@@ -34,7 +34,7 @@
   function shutdown() {
     stopped = true;
     if (observer) observer.disconnect();
-    document.querySelectorAll(`.${BADGE_CLASS}, .${MENU_CLASS}, .dpd-menu-sep, .dpd-toast, .dpd-col`).forEach((b) => b.remove());
+    document.querySelectorAll(`.${BADGE_CLASS}, .${MENU_CLASS}, .dpd-menu-sep, .dpd-toast, .dpd-col, .dpd-col-style`).forEach((b) => b.remove());
   }
 
   function send(msg) {
@@ -476,7 +476,7 @@
   // ---------- 並べ替えボタンの表示 ----------
   // 撮影日順の間は、ドライブの並べ替えボタン（「名前」などと表示される所）を「撮影日（…）」に書き換える。
   // ドライブが描き直して元の文字に戻しても、見つけ次第また書き換える。
-  const FIELD_RE = /^(名前|最終更新|最終更新日|自分が最終更新した日|自分による最終更新|自分が最後に開いた日|最終閲覧日|最終閲覧|共有日|Name|Last modified|Last modified by me|Last opened by me|Date modified|Date opened)$/;
+  const FIELD_RE = /^(名前|更新日時|最終更新|最終更新日|自分が最終更新した日|自分による最終更新|自分が最後に開いた日|最終閲覧日|最終閲覧|共有日|Name|Last modified|Last modified by me|Last opened by me|Date modified|Date opened)$/;
   const LABEL_ATTR = 'data-dpd-orig-label';
   const sortTriggers = new Set();
 
@@ -559,41 +559,65 @@
   }
 
   // ---------- リスト表示の「撮影日時」列 ----------
-  // リスト表示の見出し行で「最終更新日」の列を見つけ、そのすぐ右に「撮影日時」の列を足す。
-  // 見出しも各行のセルも、ドライブの同じ列の要素を写して作るので、幅や文字の見た目がそろう。
-  // 足した結果、列が折り返すなど形が崩れたら、列はやめて名前の横のバッジ表示に戻す。
+  // リスト表示の見出し行で「更新日時（最終更新日）」の列を見つけ、そのすぐ左に「撮影日時」の列を足す。
+  // セルは自前の簡単な要素で作り、ドライブの同じ列の class だけ借りて文字の見た目をそろえる。
+  // 幅はスタイルシートで決めるので、スクロールで新しく描かれた行にもすぐ効く。
+  // 列を足して見えなくなるなど形が崩れたら、列はやめて名前の横のバッジ表示に戻す。
   const COL_CLASS = 'dpd-col';
   const COL_HEADER_TEXT = '撮影日時';
-  const MODIFIED_RE = /最終更新|Last modified|Date modified/;
+  const COL_WIDTH = 150;
+  // 見出しの文字の「先頭」で判定する（並べ替えボタンの見出しの中に「最終更新」が含まれることがあるため）
+  const MODIFIED_RE = /^(更新日時|最終更新|Last modified|Date modified|Modified)/;
+  const LIST_ATTR = 'data-dpd-list';
   let columnsBroken = false;
   let columnsActive = false;
+  const colDiag = {};
 
   function visible(el) {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
 
-  // ドライブの要素を写す。動きを持たせる属性はすべて外し、見た目（class と style）だけ残す。
-  function cloneLook(src, text) {
-    const c = src.cloneNode(true);
-    for (const n of [c, ...c.querySelectorAll('*')]) {
-      for (const a of [...n.attributes]) if (a.name !== 'class' && a.name !== 'style') n.removeAttribute(a.name);
-    }
-    c.querySelectorAll('svg, img, button, [role="button"], input').forEach((n) => n.remove());
-    const leaves = [...c.querySelectorAll('*')].filter((n) => n.childElementCount === 0 && (n.textContent || '').trim());
-    if (leaves.length) {
-      leaves[0].textContent = text;
-      leaves.slice(1).forEach((n) => { n.textContent = ''; });
-    } else {
-      c.textContent = text;
-    }
-    c.classList.add(COL_CLASS);
+  function rectOf(n) {
+    const r = n.getBoundingClientRect();
+    const left = r.left || 0, width = r.width || 0;
+    return { left: Math.round(left), right: Math.round(left + width), top: Math.round(r.top || 0), width: Math.round(width), height: Math.round(r.height || 0) };
+  }
+
+  function shownIn(el, row) {
+    const r = rectOf(el), rr = rectOf(row);
+    let vis = 'visible';
+    try { vis = getComputedStyle(el).visibility; } catch (e) { /* ignore */ }
+    return r.width > 0 && r.height > 0 && vis !== 'hidden' && r.left >= rr.left - 1 && r.right <= rr.right + 1;
+  }
+
+  // 自前のセル。タグ（th / td）と class だけドライブの同じ列から借りる
+  function makeCell(src, kind, text) {
+    const c = document.createElement(src.tagName === 'TH' || src.tagName === 'TD' ? src.tagName : 'div');
+    c.className = `${src.className || ''} ${COL_CLASS}`.trim();
+    c.setAttribute('data-dpd-col', kind);
+    c.setAttribute('role', kind === 'header' ? 'columnheader' : 'gridcell');
+    const span = document.createElement('span');
+    span.className = 'dpd-col-text';
+    span.textContent = text;
+    c.appendChild(span);
     return c;
   }
 
-  // 見出し行と「最終更新日」の列の位置を探す。
+  function setCellText(c, text) {
+    let span = c.querySelector('.dpd-col-text');
+    if (!span) {
+      c.textContent = '';
+      span = document.createElement('span');
+      span.className = 'dpd-col-text';
+      c.appendChild(span);
+    }
+    if (span.textContent !== text) span.textContent = text;
+  }
+
+  // 見出し行と「更新日時」の列の位置を探す。
   // ドライブのリスト表示は <table role="grid"> の中の <tr>／<th>／<td> で、
-  // 見出しのセルに role が付いていないことがあるので、行の直下の子要素も見出しとして扱う。
+  // 見出しのセルに role が付いていないことがあるので、th や行の直下の子要素も見出しとして扱う。
   const ROW_SEL = 'tr, [role="row"]';
   const notOurs = (n) => !n.classList.contains(COL_CLASS);
 
@@ -612,9 +636,10 @@
       if (headers.length < 2) continue;
       const modIdx = headers.findIndex((h) => MODIFIED_RE.test((h.textContent || '').trim()));
       if (modIdx < 0) continue;
-      if (!headers.some((h) => /^(名前|Name)/.test((h.textContent || '').trim()))) continue;
+      const nameIdx = headers.findIndex((h) => /^(名前|Name)/.test((h.textContent || '').trim()));
+      if (nameIdx < 0) continue;
       if (!visible(headers[modIdx])) continue;
-      return { headerRow, headers, modIdx };
+      return { headerRow, headers, modIdx, nameIdx };
     }
     return null;
   }
@@ -646,143 +671,106 @@
     const t = dates.has(id) ? DPD.parseExifTime(dates.get(id)) : null;
     if (t) return DPD.formatTaken(t, true);
     if (pendingIds.has(id)) return '読み込み中…';
-    return '';
+    return '—';
+  }
+
+  // 幅のスタイルシート。足した列は固定幅、名前の列はその分だけ縮める（見出しと全行で同じ幅にする）
+  let styleEl = null;
+  let styleText = '';
+  function applyWidthStyle(nameIdx, nameWidth) {
+    const css = `
+      .${COL_CLASS} { flex: 0 0 ${COL_WIDTH}px !important; width: ${COL_WIDTH}px !important; min-width: ${COL_WIDTH}px !important; max-width: ${COL_WIDTH}px !important; box-sizing: border-box !important; display: flex !important; align-items: center !important; overflow: hidden !important; visibility: visible !important; }
+      .${COL_CLASS} .dpd-col-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      ${nameWidth > 0 ? `[${LIST_ATTR}] tr > :nth-child(${nameIdx + 1}):not(.${COL_CLASS}), [${LIST_ATTR}] [role="row"] > :nth-child(${nameIdx + 1}):not(.${COL_CLASS}) { flex: 0 0 ${nameWidth}px !important; width: ${nameWidth}px !important; max-width: ${nameWidth}px !important; min-width: 0 !important; box-sizing: border-box !important; }` : ''}
+    `;
+    if (!styleEl || !styleEl.isConnected) {
+      styleEl = document.createElement('style');
+      styleEl.className = COL_CLASS + '-style';
+      (document.head || document.documentElement).appendChild(styleEl);
+      styleText = '';
+    }
+    if (css !== styleText) {
+      styleEl.textContent = css;
+      styleText = css;
+    }
   }
 
   function removeColumns() {
     document.querySelectorAll('.' + COL_CLASS).forEach((n) => n.remove());
+    document.querySelectorAll(`[${LIST_ATTR}]`).forEach((n) => n.removeAttribute(LIST_ATTR));
+    if (styleEl) { styleEl.remove(); styleEl = null; styleText = ''; }
     columnsActive = false;
   }
 
-  const COL_WIDTH = 150;
-  let colPlacement = 'afterMod';   // 'afterMod'（最終更新日の右）→ 見えなければ 'afterName'（名前の右）
-  let nameShrunk = false;          // 名前の列を縮めて場所を作ったか
-  const colDiag = {};
-
-  function rectOf(n) {
-    const r = n.getBoundingClientRect();
-    const left = r.left || 0, width = r.width || 0;
-    return { left: Math.round(left), right: Math.round(left + width), top: Math.round(r.top || 0), width: Math.round(width), height: Math.round(r.height || 0) };
-  }
-
-  // 列のセルの見た目を決める。ドライブの行は flex で並ぶので、幅を固定して縮まないようにする
-  function fixColStyle(c, src) {
-    let display = '';
-    try { display = getComputedStyle(src).display; } catch (e) { /* ignore */ }
-    if (display && display !== 'none') c.style.display = display;
-    c.style.flex = `0 0 ${COL_WIDTH}px`;
-    c.style.width = `${COL_WIDTH}px`;
-    c.style.minWidth = `${COL_WIDTH}px`;
-    c.style.maxWidth = `${COL_WIDTH}px`;
-    c.style.boxSizing = 'border-box';
-    c.style.overflow = 'hidden';
-    c.style.whiteSpace = 'nowrap';
-    c.style.textOverflow = 'ellipsis';
-    c.style.visibility = 'visible';
-    c.style.opacity = '';
-  }
-
-  // 行の幅の中に収まって見えているか
-  function shownIn(el, row) {
-    const r = rectOf(el), rr = rectOf(row);
-    let vis = 'visible';
-    try { vis = getComputedStyle(el).visibility; } catch (e) { /* ignore */ }
-    return r.width > 0 && r.height > 0 && vis !== 'hidden' && r.left >= rr.left - 1 && r.right <= rr.right + 1;
-  }
-
-  // 名前の列を縮められるようにして、足した列の場所を作る
-  function allowNameShrink(cells) {
-    for (const c of cells) {
-      if (!c) continue;
-      c.style.flexShrink = '1';
-      c.style.minWidth = '0';
-    }
-  }
-
-  function placeAfter(target, el) {
-    if (el.previousElementSibling !== target) target.after(el);
+  function placeBefore(target, el) {
+    if (el.nextElementSibling !== target) target.before(el);
   }
 
   function renderColumns() {
     if (columnsBroken || settings.showColumn === false) { if (columnsActive) removeColumns(); return; }
     const layout = findListLayout();
     if (!layout) { if (columnsActive) removeColumns(); return; }
-    const { headerRow, headers, modIdx } = layout;
-    const nameIdx = Math.max(0, headers.findIndex((h) => /^(名前|Name)/.test((h.textContent || '').trim())));
-    const anchorIdx = () => (colPlacement === 'afterName' ? nameIdx : modIdx);
+    const { headerRow, headers, modIdx, nameIdx } = layout;
 
-    // 見出し
+    // 一覧（表）に印を付け、幅のスタイルを当てる
+    const table = headerRow.closest('table, [role="grid"], [role="treegrid"], [role="table"]') || headerRow.parentElement;
+    if (table && !table.hasAttribute(LIST_ATTR)) table.setAttribute(LIST_ATTR, '1');
+    const rowWidth = rectOf(headerRow).width;
+    const others = headers.reduce((sum, h, i) => (i === nameIdx ? sum : sum + rectOf(h).width), 0);
+    let nameWidth = Math.floor(rowWidth - others - COL_WIDTH - 4);
+    if (!(rowWidth > 0)) nameWidth = 0;               // 大きさが分からない時は名前の列に触らない
+    else nameWidth = Math.max(120, nameWidth);
+    applyWidthStyle(nameIdx, nameWidth);
+
+    // 見出し（「更新日時」のすぐ左）
     let head = headerRow.querySelector(`.${COL_CLASS}[data-dpd-col="header"]`);
     const created = !head;
     if (!head) {
-      head = cloneLook(headers[modIdx], COL_HEADER_TEXT);
-      head.setAttribute('data-dpd-col', 'header');
-      head.setAttribute('role', 'columnheader');
+      head = makeCell(headers[modIdx], 'header', COL_HEADER_TEXT);
       head.title = 'クリックで撮影日順（新しい順 ⇔ 古い順）';
       head.style.cursor = 'pointer';
-      fixColStyle(head, headers[modIdx]);
     }
-    placeAfter(headers[anchorIdx()], head);
-    if (nameShrunk) allowNameShrink([headers[nameIdx]]);
-
-    if (created) {
-      // 見えているか確かめ、見えなければ置き場所や名前の列の幅を変えて試す
-      const lastDrive = headers[headers.length - 1];
-      const ok = () => shownIn(head, headerRow) && (!lastDrive || shownIn(lastDrive, headerRow) || !(rectOf(lastDrive).width > 0));
-      if (!ok()) { nameShrunk = true; allowNameShrink([headers[nameIdx]]); }
-      if (!ok()) { colPlacement = 'afterName'; placeAfter(headers[nameIdx], head); }
-      if (!ok() && !shownIn(head, headerRow)) {
-        colDiag.lastFailure = { head: rectOf(head), row: rectOf(headerRow) };
-        columnsBroken = true;
-        removeColumns();
-        return;
-      }
+    placeBefore(headers[modIdx], head);
+    if (created && !shownIn(head, headerRow)) {
+      colDiag.lastFailure = { head: rectOf(head), row: rectOf(headerRow) };
+      columnsBroken = true;
+      removeColumns();
+      return;
     }
     head.classList.toggle('dpd-col-active', !!sortMode);
     head.classList.toggle('dpd-col-loading', pendingIds.size > 0 && Date.now() >= pausedUntil);
     const arrow = sortMode === 'asc' ? ' ↑' : sortMode === 'desc' ? ' ↓' : '';
-    const headLeaf = [...head.querySelectorAll('*')].find((n) => n.childElementCount === 0 && (n.textContent || '').trim()) || head;
-    if (headLeaf.textContent !== COL_HEADER_TEXT + arrow) headLeaf.textContent = COL_HEADER_TEXT + arrow;
+    setCellText(head, COL_HEADER_TEXT + arrow);
 
-    // 各行
+    // 各行（ドライブが行を使い回しても、ファイルが変わればセルを作り直す）
     let firstRowInfo = null;
     for (const row of dataRows(headerRow)) {
       const idEl = row.matches('[data-id]') ? row : row.querySelector('[data-id]');
       if (!idEl) continue;
       const id = idEl.getAttribute('data-id');
       const cells = dataCells(row, headers.length);
-      if (cells.length <= Math.max(modIdx, nameIdx)) continue;
-      let cell = row.querySelector(`.${COL_CLASS}[data-dpd-col="cell"]`);
-      const text = columnTextFor(id);
+      if (cells.length !== headers.length) continue;
+      const ours = row.querySelectorAll(`.${COL_CLASS}[data-dpd-col="cell"]`);
+      let cell = ours[0] || null;
+      for (let i = 1; i < ours.length; i++) ours[i].remove();
       if (cell && cell.getAttribute('data-dpd-id') !== id) { cell.remove(); cell = null; }
+      const text = columnTextFor(id);
       if (!cell) {
-        cell = cloneLook(cells[modIdx], text || ' ');
-        cell.setAttribute('data-dpd-col', 'cell');
+        cell = makeCell(cells[modIdx], 'cell', text);
         cell.setAttribute('data-dpd-id', id);
-        cell.setAttribute('role', 'gridcell');
-        fixColStyle(cell, cells[modIdx]);
       }
-      placeAfter(cells[anchorIdx()], cell);
-      if (nameShrunk) allowNameShrink([cells[nameIdx]]);
-      const leaf = [...cell.querySelectorAll('*')].find((n) => n.childElementCount === 0) || cell;
-      const shown = text || '—';
-      if (leaf.textContent !== shown) leaf.textContent = shown;
+      placeBefore(cells[modIdx], cell);
+      setCellText(cell, text);
       cell.classList.toggle('dpd-col-pending', pendingIds.has(id));
       if (!firstRowInfo) {
-        firstRowInfo = {
-          cells: cells.length, row: rectOf(row),
-          cellWidths: cells.map((c) => rectOf(c).width), ourCell: rectOf(cell), ourCellShown: shownIn(cell, row)
-        };
+        firstRowInfo = { cells: cells.length, row: rectOf(row), cellWidths: cells.map((c) => rectOf(c).width), ourCell: rectOf(cell), ourCellShown: shownIn(cell, row) };
       }
     }
-    let headStyle = {};
-    try { const cs = getComputedStyle(head); headStyle = { display: cs.display, visibility: cs.visibility, overflow: getComputedStyle(headerRow).overflow }; } catch (e) { /* ignore */ }
     Object.assign(colDiag, {
       headerTexts: headers.map((h) => (h.textContent || '').trim().slice(0, 20)),
-      headerTags: headers.map((h) => h.tagName.toLowerCase()),
       headerWidths: headers.map((h) => rectOf(h).width),
-      modIdx, nameIdx, placement: colPlacement, nameShrunk,
-      headerRow: rectOf(headerRow), ourHeader: rectOf(head), ourHeaderShown: shownIn(head, headerRow), headStyle,
+      modIdx, nameIdx, nameWidth,
+      headerRow: rectOf(headerRow), ourHeader: rectOf(head), ourHeaderShown: shownIn(head, headerRow),
       firstRow: firstRowInfo
     });
     columnsActive = true;
@@ -869,6 +857,7 @@
       }
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded', 'style'] });
+    window.addEventListener('resize', () => scheduleScan());
     setInterval(() => {
       if (stopped) return;
       if (pausedUntil && Date.now() >= pausedUntil) {
