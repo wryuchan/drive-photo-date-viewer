@@ -296,7 +296,8 @@ test('リスト表示: 「最終更新日」の右に「撮影日時」の列が
     head.click();
     await sleep(600);
     assert.strictEqual(local.sortMode, 'desc');
-    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時 ↓');
+    assert.strictEqual(d.querySelector('#hdr .dpd-col .dpd-col-text').textContent.trim(), '撮影日時');
+    assert.ok(d.querySelector('#hdr .dpd-col .dpd-col-arrow svg'), 'ドライブの見出しの svg を矢印として使う');
     const names = () => [...d.querySelectorAll('#list [data-id]')].map((r) => r.querySelector('.c-name:not(.dpd-col)').textContent.trim());
     assert.deepStrictEqual(names(), ['フォルダ', 'new.JPG', 'old.jpg', 'noexif.jpg']);
     d.querySelector('#hdr .dpd-col').click();
@@ -473,7 +474,7 @@ test('ドライブのリスト表示（table / th / td）: 「撮影日時」列
     await sleep(700);
     assert.strictEqual(local.sortMode, 'desc');
     assert.deepStrictEqual(names(), ['new.JPG', 'mid.heic', 'old.jpg', 'noexif.jpg']);
-    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時 ↓');
+    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時↓');
     d.querySelector('#hdr .dpd-col').click();
     await sleep(700);
     assert.deepStrictEqual(names(), ['old.jpg', 'mid.heic', 'new.JPG', 'noexif.jpg']);
@@ -495,5 +496,42 @@ test('ドライブのリスト表示（table / th / td）: 「撮影日時」列
     await new Promise((r) => w.setTimeout(r, 0));
     assert.strictEqual(r0.querySelectorAll('.dpd-col').length, 1);
     assert.strictEqual(r0.querySelector('.dpd-col').getAttribute('data-dpd-id'), IDS.b);
+  } finally { w.close(); }
+});
+
+test('並べ替えの矢印: ドライブの矢印を写して使い、撮影日順の間はドライブ側の矢印を隠す', async () => {
+  const { w, local } = setupTable();
+  try {
+    const d = w.document;
+    // ドライブが「名前」で昇順に並べている状態にする（矢印つき）
+    const nameTh = d.querySelector('#hdr .h-name');
+    nameTh.setAttribute('aria-sort', 'ascending');
+    nameTh.insertAdjacentHTML('beforeend', '<svg class="drive-arrow" width="18" height="18" viewBox="0 0 24 24" jsname="x"><path d="M4 12l8-8 8 8"/></svg>');
+    await sleep(900);
+    const head = () => d.querySelector('#hdr .dpd-col');
+    assert.strictEqual(head().querySelector('.dpd-col-arrow'), null, '撮影日順でない時は矢印なし');
+    head().click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, 'desc');
+    const ours = head().querySelector('.dpd-col-arrow svg');
+    assert.ok(ours, 'ドライブの矢印を写した svg がある');
+    assert.strictEqual(ours.getAttribute('class'), 'drive-arrow');
+    assert.strictEqual(ours.getAttribute('jsname'), null);
+    assert.strictEqual(ours.querySelector('path').getAttribute('d'), 'M4 12l8-8 8 8');
+    assert.strictEqual(ours.style.transform, 'rotate(180deg)', 'ドライブの矢印は昇順なので、新しい順では逆向き');
+    // ドライブ側の矢印には隠すための印が付き、表には「撮影日順」の印が付く
+    assert.strictEqual(nameTh.querySelector('svg').getAttribute('data-dpd-drive-arrow'), '1');
+    assert.ok(d.getElementById('tbl').hasAttribute('data-dpd-sorting'));
+    assert.match(d.querySelector('style.dpd-col-style').textContent, /\[data-dpd-sorting\] \[data-dpd-drive-arrow\] \{ visibility: hidden/);
+    head().click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, 'asc');
+    assert.strictEqual(head().querySelector('.dpd-col-arrow svg').style.transform, '');
+    // ドライブの見出しを押すと撮影日順をやめ、ドライブの矢印が戻る
+    nameTh.click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, '');
+    assert.ok(!d.getElementById('tbl').hasAttribute('data-dpd-sorting'));
+    assert.strictEqual(head().querySelector('.dpd-col-arrow'), null);
   } finally { w.close(); }
 });

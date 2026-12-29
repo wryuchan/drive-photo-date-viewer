@@ -681,6 +681,9 @@
     const css = `
       .${COL_CLASS} { flex: 0 0 ${COL_WIDTH}px !important; width: ${COL_WIDTH}px !important; min-width: ${COL_WIDTH}px !important; max-width: ${COL_WIDTH}px !important; box-sizing: border-box !important; display: flex !important; align-items: center !important; overflow: hidden !important; visibility: visible !important; }
       .${COL_CLASS} .dpd-col-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .${COL_CLASS} .dpd-col-arrow { display: inline-flex; align-items: center; flex: 0 0 auto; margin-left: 4px; }
+      .${COL_CLASS} .dpd-col-arrow svg { transition: transform 0.15s; }
+      [${LIST_ATTR}][data-dpd-sorting] [data-dpd-drive-arrow] { visibility: hidden !important; }
       ${nameWidth > 0 ? `[${LIST_ATTR}] tr > :nth-child(${nameIdx + 1}):not(.${COL_CLASS}), [${LIST_ATTR}] [role="row"] > :nth-child(${nameIdx + 1}):not(.${COL_CLASS}) { flex: 0 0 ${nameWidth}px !important; width: ${nameWidth}px !important; max-width: ${nameWidth}px !important; min-width: 0 !important; box-sizing: border-box !important; }` : ''}
     `;
     if (!styleEl || !styleEl.isConnected) {
@@ -697,13 +700,84 @@
 
   function removeColumns() {
     document.querySelectorAll('.' + COL_CLASS).forEach((n) => n.remove());
-    document.querySelectorAll(`[${LIST_ATTR}]`).forEach((n) => n.removeAttribute(LIST_ATTR));
+    document.querySelectorAll(`[${LIST_ATTR}]`).forEach((n) => { n.removeAttribute(LIST_ATTR); n.removeAttribute('data-dpd-sorting'); });
+    document.querySelectorAll('[data-dpd-drive-arrow]').forEach((n) => n.removeAttribute('data-dpd-drive-arrow'));
     if (styleEl) { styleEl.remove(); styleEl = null; styleText = ''; }
     columnsActive = false;
   }
 
   function placeBefore(target, el) {
     if (el.nextElementSibling !== target) target.before(el);
+  }
+
+  // ---- 並べ替えの矢印 ----
+  // ドライブの見出しで、今並べ替えに使われている列の矢印（svg）を見つける。
+  // その矢印を写して「撮影日時」の見出しに使い（形・大きさ・色をそろえる）、
+  // 撮影日順の間はドライブ側の矢印を隠す（ドライブの見出しを押せば元に戻る）。
+  let arrowTemplate = null; // { node, dir: 'asc' | 'desc' }
+
+  function findDriveArrow(headers) {
+    const usable = (svg) => svg && !svg.closest('[aria-haspopup], button, [role="button"]');
+    for (const h of headers) {
+      const sort = (h.getAttribute('aria-sort') || '').toLowerCase();
+      if (sort !== 'ascending' && sort !== 'descending') continue;
+      const svg = [...h.querySelectorAll('svg')].find(usable);
+      if (svg) return { svg, dir: sort === 'descending' ? 'desc' : 'asc', header: h };
+    }
+    for (const h of headers) {
+      if (h.querySelector('[aria-haspopup]')) continue;
+      const svg = [...h.querySelectorAll('svg')].find(usable);
+      if (svg) return { svg, dir: 'asc', header: h };
+    }
+    return null;
+  }
+
+  function copyArrow(svg) {
+    const c = svg.cloneNode(true);
+    for (const n of [c, ...c.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) if (/^(on|js|data-|id$|aria-|tabindex$)/i.test(a.name)) n.removeAttribute(a.name);
+    }
+    try {
+      const cs = getComputedStyle(svg);
+      for (const k of ['width', 'height', 'fill', 'color']) if (cs[k]) c.style[k] = cs[k];
+    } catch (e) { /* ignore */ }
+    c.setAttribute('aria-hidden', 'true');
+    return c;
+  }
+
+  function updateArrows(headers, head, table) {
+    const found = findDriveArrow(headers);
+    document.querySelectorAll('[data-dpd-drive-arrow]').forEach((n) => { if (!found || n !== found.svg) n.removeAttribute('data-dpd-drive-arrow'); });
+    if (found) {
+      found.svg.setAttribute('data-dpd-drive-arrow', '1');
+      if (!arrowTemplate || arrowTemplate.source !== found.svg || arrowTemplate.dir !== found.dir) {
+        arrowTemplate = { node: copyArrow(found.svg), dir: found.dir, source: found.svg };
+      }
+    }
+    if (table) table.toggleAttribute('data-dpd-sorting', !!sortMode);
+
+    let box = head.querySelector('.dpd-col-arrow');
+    if (!sortMode) { if (box) box.remove(); return; }
+    if (!box) {
+      box = document.createElement('span');
+      box.className = 'dpd-col-arrow';
+      head.appendChild(box);
+    }
+    const kind = arrowTemplate ? 'svg' : 'text';
+    if (box.getAttribute('data-kind') !== kind || (kind === 'svg' && box.__tpl !== arrowTemplate)) {
+      box.textContent = '';
+      if (kind === 'svg') box.appendChild(arrowTemplate.node.cloneNode(true));
+      box.setAttribute('data-kind', kind);
+      box.__tpl = arrowTemplate;
+    }
+    if (kind === 'svg') {
+      const svg = box.querySelector('svg');
+      const flip = sortMode !== arrowTemplate.dir;
+      if (svg) svg.style.transform = flip ? 'rotate(180deg)' : '';
+    } else {
+      const t = sortMode === 'asc' ? '↑' : '↓';
+      if (box.textContent !== t) box.textContent = t;
+    }
   }
 
   function renderColumns() {
@@ -739,8 +813,8 @@
     }
     head.classList.toggle('dpd-col-active', !!sortMode);
     head.classList.toggle('dpd-col-loading', pendingIds.size > 0 && Date.now() >= pausedUntil);
-    const arrow = sortMode === 'asc' ? ' ↑' : sortMode === 'desc' ? ' ↓' : '';
-    setCellText(head, COL_HEADER_TEXT + arrow);
+    setCellText(head, COL_HEADER_TEXT);
+    try { updateArrows(headers, head, table); } catch (e) { /* 矢印の形が想定外でも列は出す */ }
 
     // 各行（ドライブが行を使い回しても、ファイルが変わればセルを作り直す）
     let firstRowInfo = null;
@@ -769,6 +843,9 @@
     Object.assign(colDiag, {
       headerTexts: headers.map((h) => (h.textContent || '').trim().slice(0, 20)),
       headerWidths: headers.map((h) => rectOf(h).width),
+      headerSort: headers.map((h) => h.getAttribute('aria-sort') || ''),
+      headerSvgs: headers.map((h) => h.querySelectorAll('svg').length),
+      arrowFound: !!arrowTemplate, arrowDir: arrowTemplate ? arrowTemplate.dir : '',
       modIdx, nameIdx, nameWidth,
       headerRow: rectOf(headerRow), ourHeader: rectOf(head), ourHeaderShown: shownIn(head, headerRow),
       firstRow: firstRowInfo
