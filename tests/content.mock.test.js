@@ -183,3 +183,35 @@ test('アイコンの画面から元に戻した時は、ボタンの表示も�
     assert.strictEqual(d.querySelectorAll('[data-dpd-orig-label]').length, 0);
   } finally { w.close(); }
 });
+
+test('写真をクリックしてドライブが一覧を描き直しても、元の並びが見えずに撮影日順のまま', async () => {
+  const { w, order } = setup({ url: 'https://drive.google.com/drive/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', stored: { sortMode: 'desc' }, respond: okRespond });
+  try {
+    await sleep(900);
+    const d = w.document;
+    const sorted = ['フォルダ', 'new.JPG', 'memo.pdf', 'mid.heic', 'old.jpg', 'noexif.jpg'];
+    assert.deepStrictEqual(order(), sorted);
+    const grid = d.getElementById('grid');
+    const originalHtml = `<div class="row">${tile('f', 'フォルダ')}${tile('a', 'old.jpg')}</div>
+      <div class="row">${tile('p', 'memo.pdf')}${tile('d', 'noexif.jpg')}</div>
+      <div class="row">${tile('b', 'new.JPG')}${tile('c', 'mid.heic')}</div>`;
+    // 1) クリックで、ドライブが要素をドライブの順に並べ直す
+    const rows = [...grid.querySelectorAll('.row')];
+    const wraps = [...grid.querySelectorAll('.wrap')];
+    const byText = (t) => wraps.find((x) => x.textContent.includes(t));
+    rows[0].append(byText('フォルダ'), byText('old.jpg'));
+    rows[1].append(byText('memo.pdf'), byText('noexif.jpg'));
+    rows[2].append(byText('new.JPG'), byText('mid.heic'));
+    // 次の描画より前（MutationObserver の処理が終わった時点）で、もう撮影日順に戻っている
+    await new Promise((r) => w.setTimeout(r, 0));
+    assert.deepStrictEqual(order(), sorted);
+    // 2) クリックで、ドライブが一覧を丸ごと作り直す
+    grid.innerHTML = originalHtml;
+    await new Promise((r) => w.setTimeout(r, 0));
+    assert.deepStrictEqual(order(), sorted);
+    // 並べ替えボタンの表示も描き直し直後から「撮影日」
+    d.getElementById('sortbtn').innerHTML = '<span class="lbl">名前</span>';
+    await new Promise((r) => w.setTimeout(r, 0));
+    assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '撮影日（新しい順）');
+  } finally { w.close(); }
+});

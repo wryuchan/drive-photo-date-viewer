@@ -102,6 +102,19 @@
     return u;
   }
 
+  // 要素ごとのファイル名の読み取り結果を覚えておく（すばやく並べ直すため）
+  const nameCache = new WeakMap();
+
+  function cachedName(el, id) {
+    const c = nameCache.get(el);
+    if (c && c.id === id && (!c.node || (c.node.isConnected && el.contains(c.node) &&
+        (c.node.textContent || '').trim() === c.name))) return c;
+    const found = findName(el);
+    const entry = found ? { id, name: found.name, node: found.node } : { id, name: null, node: null };
+    nameCache.set(el, entry);
+    return entry;
+  }
+
   function collectItems() {
     const out = [];
     for (const el of document.querySelectorAll('[data-id]')) {
@@ -110,8 +123,8 @@
       if (el.closest(`.${BADGE_CLASS}, [role="menu"], [role="navigation"], nav, [role="tree"]`)) continue;
       const parent = el.parentElement && el.parentElement.closest('[data-id]');
       if (parent && parent.getAttribute('data-id') === id) continue;
-      const found = findName(el);
-      if (!found) continue;
+      const found = cachedName(el, id);
+      if (!found.name) continue;
       if (!seq.has(id)) seq.set(id, seqCounter++);
       out.push({ el, id, name: found.name, nameNode: found.node });
     }
@@ -405,6 +418,25 @@
     }
   }
 
+  // 描き直しへの即時対応。ドライブと並べ替えの取り合いになった時は、しばらく即時対応を止める。
+  let quickTimes = [];
+  let quickPausedUntil = 0;
+
+  function quickResort() {
+    if (stopped || !sortMode || Date.now() < quickPausedUntil) return;
+    if (location.href !== lastHref) return; // 画面が変わった時は通常の処理に任せる
+    try {
+      const moved = permute(collectItems(), sortMode);
+      relabelTriggers();
+      if (moved) {
+        const now = Date.now();
+        quickTimes = quickTimes.filter((t) => now - t < 1000);
+        quickTimes.push(now);
+        if (quickTimes.length > 15) quickPausedUntil = now + 5000;
+      }
+    } catch (e) { /* 想定外の画面構造なら何もしない */ }
+  }
+
   // ---------- 全体 ----------
 
   async function scan() {
@@ -464,6 +496,9 @@
         const ours = (n) => n.nodeType === 8 || (n.nodeType === 1 && n.classList &&
           (n.classList.contains(BADGE_CLASS) || n.classList.contains('dpd-toast')));
         if (nodes.length && nodes.every(ours)) continue;
+        // ドライブが一覧を描き直した（写真をクリックした時など）ら、画面に出る前にすぐ並べ直す。
+        // MutationObserver の処理は描画より先に走るので、元の並びが一瞬見えることがなくなる。
+        quickResort();
         scheduleScan();
         return;
       }
