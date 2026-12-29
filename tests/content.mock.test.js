@@ -535,3 +535,38 @@ test('並べ替えの矢印: ドライブの矢印を写して使い、撮影日
     assert.strictEqual(head().querySelector('.dpd-col-arrow'), null);
   } finally { w.close(); }
 });
+
+test('並べ替えの矢印: 矢印の下の水色の丸ごと写し、元の列では丸ごと隠す', async () => {
+  const { w, local } = setupTable();
+  try {
+    const d = w.document;
+    const modTh = d.querySelector('#hdr .h-mod');
+    modTh.setAttribute('aria-sort', 'descending');
+    modTh.insertAdjacentHTML('beforeend', '<span class="sort-badge" data-w="24" data-h="24" style="display: inline-flex; background-color: rgb(194, 231, 255); border-radius: 50%; width: 24px; height: 24px"><svg class="drive-arrow" width="18" height="18" viewBox="0 0 24 24"><path d="M4 12l8 8 8-8"/></svg></span>');
+    await sleep(900);
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, 'desc');
+    // ドライブ側は、丸を含む入れ物ごと隠す印が付く
+    assert.strictEqual(modTh.querySelector('.sort-badge').getAttribute('data-dpd-drive-arrow'), '1');
+    assert.strictEqual(modTh.querySelector('svg').getAttribute('data-dpd-drive-arrow'), null);
+    // 撮影日時の見出しには、丸と矢印が一緒に出る
+    const badge = d.querySelector('#hdr .dpd-col .dpd-col-arrow .sort-badge');
+    assert.ok(badge, '丸の入れ物も写す');
+    assert.strictEqual(badge.style.backgroundColor, 'rgb(194, 231, 255)');
+    assert.ok([badge.style.borderTopLeftRadius, badge.style.borderRadius].includes('50%'));
+    assert.ok(badge.querySelector('svg'));
+    // ドライブの矢印は「新しい順」向きなので、新しい順のままでは回さない。古い順で矢印だけ回す
+    assert.strictEqual(badge.querySelector('svg').style.transform, '');
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(700);
+    const badge2 = d.querySelector('#hdr .dpd-col .dpd-col-arrow .sort-badge');
+    assert.strictEqual(badge2.querySelector('svg').style.transform, 'rotate(180deg)');
+    assert.strictEqual(badge2.style.transform || '', '');
+    // 調査情報に丸の情報が入る
+    const res = await new Promise((r) => w.__dpdOnMessage({ type: 'diagnose' }, { id: 'ext' }, r));
+    const arrow = JSON.parse(JSON.stringify(res.info.columns.arrow));
+    assert.strictEqual(arrow.dir, 'desc');
+    assert.ok(arrow.chain.some((c) => c.isBox && c.bg === 'rgb(194, 231, 255)'));
+  } finally { w.close(); }
+});

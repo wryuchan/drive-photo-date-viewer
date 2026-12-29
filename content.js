@@ -716,43 +716,122 @@
   // 撮影日順の間はドライブ側の矢印を隠す（ドライブの見出しを押せば元に戻る）。
   let arrowTemplate = null; // { node, dir: 'asc' | 'desc' }
 
+  // 矢印の「まとまり」: 矢印の svg と、その下に敷かれた水色の丸などを含む小さな入れ物。
+  // svg から親へたどり、見出しの文字を含まない小さな（48px 以下の）要素までを一つとみなす。
+  function arrowContainer(svg, header) {
+    let best = svg;
+    let n = svg.parentElement;
+    while (n && n !== header && header.contains(n)) {
+      const r = rectOf(n);
+      if (!(r.width > 0) || r.width > 56 || r.height > 56) break;
+      if (n.querySelectorAll('svg').length > 1) break;
+      if ((n.textContent || '').trim()) break; // 見出しの文字まで含んだら止める
+      best = n;
+      n = n.parentElement;
+    }
+    return best;
+  }
+
   function findDriveArrow(headers) {
-    const usable = (svg) => svg && !svg.closest('[aria-haspopup], button, [role="button"]');
+    const usable = (svg) => svg && !svg.closest('[aria-haspopup], button, [role="button"], .' + COL_CLASS);
+    const pick = (h, dir) => {
+      const svg = [...h.querySelectorAll('svg')].find(usable);
+      return svg ? { svg, box: arrowContainer(svg, h), dir, header: h } : null;
+    };
     for (const h of headers) {
       const sort = (h.getAttribute('aria-sort') || '').toLowerCase();
       if (sort !== 'ascending' && sort !== 'descending') continue;
-      const svg = [...h.querySelectorAll('svg')].find(usable);
-      if (svg) return { svg, dir: sort === 'descending' ? 'desc' : 'asc', header: h };
+      const f = pick(h, sort === 'descending' ? 'desc' : 'asc');
+      if (f) return f;
     }
     for (const h of headers) {
       if (h.querySelector('[aria-haspopup]')) continue;
-      const svg = [...h.querySelectorAll('svg')].find(usable);
-      if (svg) return { svg, dir: 'asc', header: h };
+      const f = pick(h, 'asc');
+      if (f) return f;
     }
     return null;
   }
 
-  function copyArrow(svg) {
-    const c = svg.cloneNode(true);
-    for (const n of [c, ...c.querySelectorAll('*')]) {
-      for (const a of [...n.attributes]) if (/^(on|js|data-|id$|aria-|tabindex$)/i.test(a.name)) n.removeAttribute(a.name);
+  // 見た目に関わるスタイルを、写した要素に直接書き込む（ドライブの class が効かない場所でも同じ見た目にする）
+  const LOOK_PROPS = ['display', 'position', 'top', 'right', 'bottom', 'left', 'width', 'height', 'minWidth', 'minHeight',
+    'marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'boxSizing', 'backgroundColor', 'backgroundImage', 'borderRadius', 'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius',
+    'borderBottomRightRadius', 'borderTopWidth', 'borderTopStyle', 'borderTopColor', 'borderRightWidth', 'borderRightStyle',
+    'borderRightColor', 'borderBottomWidth', 'borderBottomStyle', 'borderBottomColor', 'borderLeftWidth', 'borderLeftStyle',
+    'borderLeftColor', 'color', 'fill', 'stroke', 'opacity', 'alignItems', 'justifyContent', 'flexShrink', 'overflow', 'verticalAlign'];
+
+  function inlineLook(orig, copy) {
+    let cs;
+    try { cs = getComputedStyle(orig); } catch (e) { return; }
+    for (const k of LOOK_PROPS) { if (cs[k]) copy.style[k] = cs[k]; }
+    copy.style.visibility = 'visible';
+    // ::before / ::after で描かれた丸も、中に要素を作って写す
+    for (const pseudo of ['::before', '::after']) {
+      let ps;
+      try { ps = getComputedStyle(orig, pseudo); } catch (e) { continue; }
+      if (!ps || !ps.content || ps.content === 'none') continue;
+      const bg = ps.backgroundColor;
+      if (!bg || bg === 'transparent' || /rgba\(.*,\s*0\)$/.test(bg)) continue;
+      const dot = document.createElement('span');
+      dot.className = 'dpd-col-arrow-bg';
+      for (const k of ['position', 'top', 'right', 'bottom', 'left', 'width', 'height', 'backgroundColor', 'borderTopLeftRadius',
+        'borderTopRightRadius', 'borderBottomLeftRadius', 'borderBottomRightRadius', 'opacity', 'transform']) {
+        if (ps[k]) dot.style[k] = ps[k];
+      }
+      if (!dot.style.position || dot.style.position === 'static') dot.style.position = 'absolute';
+      dot.style.pointerEvents = 'none';
+      if (!copy.style.position || copy.style.position === 'static') copy.style.position = 'relative';
+      if (pseudo === '::before') copy.insertBefore(dot, copy.firstChild); else copy.appendChild(dot);
+      if (pseudo === '::before') { const svg = copy.querySelector('svg'); if (svg) svg.style.position = 'relative'; }
     }
-    try {
-      const cs = getComputedStyle(svg);
-      for (const k of ['width', 'height', 'fill', 'color']) if (cs[k]) c.style[k] = cs[k];
-    } catch (e) { /* ignore */ }
+  }
+
+  function copyArrow(box) {
+    const c = box.cloneNode(true);
+    const origs = [box, ...box.querySelectorAll('*')];
+    const copies = [c, ...c.querySelectorAll('*')];
+    origs.forEach((o, i) => { if (copies[i]) inlineLook(o, copies[i]); });
+    for (const n of [c, ...c.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) if (/^(on|js|data-|id$|aria-|tabindex$|role$)/i.test(a.name)) n.removeAttribute(a.name);
+    }
     c.setAttribute('aria-hidden', 'true');
+    // 入れ物ごと写すので、位置は自分の見出しの中で普通に並べる
+    c.style.position = c.style.position === 'absolute' || c.style.position === 'fixed' ? 'relative' : c.style.position;
+    c.style.top = c.style.left = c.style.right = c.style.bottom = '';
+    c.style.margin = '0';
     return c;
+  }
+
+  function describeArrow(found) {
+    if (!found) return null;
+    const chain = [];
+    let n = found.svg;
+    for (let i = 0; i < 5 && n && n !== found.header.parentElement; i++) {
+      let cs = {}, before = {}, after = {};
+      try { cs = getComputedStyle(n); before = getComputedStyle(n, '::before'); after = getComputedStyle(n, '::after'); } catch (e) { /* ignore */ }
+      const r = rectOf(n);
+      chain.push({
+        tag: n.tagName.toLowerCase(), isBox: n === found.box, w: r.width, h: r.height,
+        bg: cs.backgroundColor || '', radius: cs.borderTopLeftRadius || '', position: cs.position || '',
+        beforeBg: before.content && before.content !== 'none' ? before.backgroundColor : '',
+        afterBg: after.content && after.content !== 'none' ? after.backgroundColor : ''
+      });
+      if (n === found.header) break;
+      n = n.parentElement;
+    }
+    return { dir: found.dir, chain };
   }
 
   function updateArrows(headers, head, table) {
     const found = findDriveArrow(headers);
-    document.querySelectorAll('[data-dpd-drive-arrow]').forEach((n) => { if (!found || n !== found.svg) n.removeAttribute('data-dpd-drive-arrow'); });
+    const mark = found ? found.box : null;
+    document.querySelectorAll('[data-dpd-drive-arrow]').forEach((n) => { if (n !== mark) n.removeAttribute('data-dpd-drive-arrow'); });
     if (found) {
-      found.svg.setAttribute('data-dpd-drive-arrow', '1');
-      if (!arrowTemplate || arrowTemplate.source !== found.svg || arrowTemplate.dir !== found.dir) {
-        arrowTemplate = { node: copyArrow(found.svg), dir: found.dir, source: found.svg };
+      mark.setAttribute('data-dpd-drive-arrow', '1');
+      if (!arrowTemplate || arrowTemplate.source !== mark || arrowTemplate.dir !== found.dir) {
+        arrowTemplate = { node: copyArrow(mark), dir: found.dir, source: mark };
       }
+      colDiag.arrow = describeArrow(found);
     }
     if (table) table.toggleAttribute('data-dpd-sorting', !!sortMode);
 
@@ -771,6 +850,7 @@
       box.__tpl = arrowTemplate;
     }
     if (kind === 'svg') {
+      // 回すのは矢印（svg）だけ。下の丸はそのまま
       const svg = box.querySelector('svg');
       const flip = sortMode !== arrowTemplate.dir;
       if (svg) svg.style.transform = flip ? 'rotate(180deg)' : '';
