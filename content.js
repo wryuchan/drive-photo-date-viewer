@@ -579,24 +579,55 @@
     return c;
   }
 
-  // 見出し行と「最終更新日」の列の位置を探す
+  // 見出し行と「最終更新日」の列の位置を探す。
+  // ドライブのリスト表示は <table role="grid"> の中の <tr>／<th>／<td> で、
+  // 見出しのセルに role が付いていないことがあるので、行の直下の子要素も見出しとして扱う。
+  const ROW_SEL = 'tr, [role="row"]';
+  const notOurs = (n) => !n.classList.contains(COL_CLASS);
+
+  function headerCellsOf(row) {
+    const byRole = [...row.querySelectorAll('[role="columnheader"], th')].filter(notOurs)
+      .filter((h) => !(h.parentElement && h.parentElement.closest('[role="columnheader"], th')));
+    if (byRole.length >= 2) return byRole;
+    return [...row.children].filter(notOurs);
+  }
+
   function findListLayout() {
-    for (const headerRow of document.querySelectorAll('[role="row"]')) {
-      if (headerRow.closest('[role="menu"],[role="dialog"]')) continue;
-      const headers = [...headerRow.querySelectorAll('[role="columnheader"]')].filter((h) => !h.classList.contains(COL_CLASS));
+    for (const headerRow of document.querySelectorAll(ROW_SEL)) {
+      if (headerRow.closest('[role="menu"],[role="dialog"],[role="tree"],nav')) continue;
+      if (headerRow.hasAttribute('data-id') || headerRow.querySelector('[data-id]')) continue;
+      const headers = headerCellsOf(headerRow);
       if (headers.length < 2) continue;
       const modIdx = headers.findIndex((h) => MODIFIED_RE.test((h.textContent || '').trim()));
       if (modIdx < 0) continue;
+      if (!headers.some((h) => /^(名前|Name)/.test((h.textContent || '').trim()))) continue;
       if (!visible(headers[modIdx])) continue;
-      const scope = headerRow.closest('[role="grid"],[role="treegrid"],[role="table"]') || headerRow.parentElement;
-      return { headerRow, headers, modIdx, scope };
+      return { headerRow, headers, modIdx };
     }
     return null;
   }
 
-  function dataCells(row) {
-    return [...row.querySelectorAll('[role="gridcell"],[role="cell"]')]
-      .filter((c) => !c.classList.contains(COL_CLASS) && c.parentElement && !c.parentElement.closest('[role="gridcell"],[role="cell"]'));
+  // 1 行のセル。見出しと同じ数になる取り方を選ぶ
+  function dataCells(row, count) {
+    const direct = [...row.children].filter(notOurs);
+    if (direct.length === count) return direct;
+    const byRole = [...row.querySelectorAll('[role="gridcell"],[role="cell"],td')]
+      .filter((c) => notOurs(c) && c.parentElement && !c.parentElement.closest('[role="gridcell"],[role="cell"],td'));
+    if (byRole.length === count) return byRole;
+    return direct.length > byRole.length ? direct : byRole;
+  }
+
+  // ファイルの行（data-id を持つ行）を集める
+  function dataRows(headerRow) {
+    const rows = new Set();
+    for (const el of document.querySelectorAll('[data-id]')) {
+      if (!DPD.isLikelyFileId(el.getAttribute('data-id'))) continue;
+      const row = el.closest(ROW_SEL);
+      if (!row || row === headerRow) continue;
+      if (row.closest('[role="menu"],[role="dialog"],[role="tree"],nav,[role="navigation"]')) continue;
+      rows.add(row);
+    }
+    return [...rows];
   }
 
   function columnTextFor(id) {
@@ -615,7 +646,7 @@
     if (columnsBroken || settings.showColumn === false) { if (columnsActive) removeColumns(); return; }
     const layout = findListLayout();
     if (!layout) { if (columnsActive) removeColumns(); return; }
-    const { headerRow, headers, modIdx, scope } = layout;
+    const { headerRow, headers, modIdx } = layout;
     const modHeader = headers[modIdx];
 
     // 見出し
@@ -644,12 +675,11 @@
     if (headLeaf.textContent !== COL_HEADER_TEXT + arrow) headLeaf.textContent = COL_HEADER_TEXT + arrow;
 
     // 各行
-    for (const row of scope.querySelectorAll('[role="row"]')) {
-      if (row === headerRow) continue;
+    for (const row of dataRows(headerRow)) {
       const idEl = row.matches('[data-id]') ? row : row.querySelector('[data-id]');
       if (!idEl) continue;
       const id = idEl.getAttribute('data-id');
-      const cells = dataCells(row);
+      const cells = dataCells(row, headers.length);
       if (cells.length <= modIdx) continue;
       const modCell = cells[modIdx];
       let cell = row.querySelector(`.${COL_CLASS}[data-dpd-col="cell"]`);
@@ -722,7 +752,7 @@
     });
     // リスト表示の列見出し（名前・最終更新など）を押したら、ドライブの並びに戻す
     document.addEventListener('click', (ev) => {
-      const header = ev.target.closest && ev.target.closest('[role="columnheader"]');
+      const header = ev.target.closest && ev.target.closest('[role="columnheader"], th');
       if (header && header.classList.contains(COL_CLASS)) {
         ev.preventDefault();
         ev.stopPropagation();

@@ -412,3 +412,79 @@ test('調査用の情報にはファイル名や ID が入らない', async () =
     assert.strictEqual(w.__dpdOnMessage({ type: 'diagnose' }, { id: 'other' }, () => {}), false);
   } finally { w.close(); }
 });
+
+// ドライブの実際のリスト表示に近い形: <table role="grid"> の <thead><th> と <tbody><tr role="row"><td>
+// （見出しのセルに role が付いていない）。2026-12-29 に送ってもらった調査情報をもとにした
+function setupTable({ stored = {} } = {}) {
+  const row = (key, name, mod) => `<tr role="row" data-id="${IDS[key]}" data-w="900" data-h="48" style="display:flex">
+      <td class="c-name"><div><span>${name}</span></div></td><td class="c-owner"><span>自分</span></td>
+      <td class="c-mod" jsaction="click:abc"><span>${mod}</span></td><td class="c-size"><span>1 MB</span></td><td class="c-more"></td></tr>`;
+  const dom = new JSDOM(`<!doctype html><body><div role="region"><section><div>
+    <table role="grid" id="tbl">
+      <thead><tr id="hdr" data-w="900" data-h="40" style="display:flex">
+        <th class="h-name"><span>名前</span></th><th class="h-owner"><span>オーナー</span></th>
+        <th class="h-mod" jsaction="click:sort"><span>最終更新日</span></th><th class="h-size"><span>ファイルサイズ</span></th><th class="h-more"></th>
+      </tr></thead>
+      <tbody>
+        ${row('a', 'old.jpg', '2024/02/02')}
+        ${row('b', 'new.JPG', '2024/03/03')}
+        ${row('d', 'noexif.jpg', '2024/04/04')}
+        ${row('c', 'mid.heic', '2024/05/05')}
+      </tbody>
+    </table></div></section></div></body>`, { url: 'https://drive.google.com/drive/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  w.Element.prototype.getBoundingClientRect = function () {
+    const el = this.closest('[data-w]');
+    if (!el) return { width: 0, height: 0, top: 0, left: 0 };
+    const top = el.id === 'hdr' ? 0 : 40 + 48 * [...el.parentElement.children].indexOf(el);
+    return { width: Number(el.dataset.w), height: Number(el.dataset.h), top, left: 0 };
+  };
+  w.CSS = w.CSS || {};
+  w.CSS.escape = (s) => s;
+  const local = { ...stored };
+  w.chrome = {
+    runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: 'test' }), onMessage: { addListener(fn) { w.__dpdOnMessage = fn; } },
+      sendMessage(msg, cb) { setTimeout(() => cb(okRespond(msg)), 0); } },
+    storage: {
+      sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
+      local: { get(def, cb) { setTimeout(() => cb({ ...def, ...local }), 0); }, set(o) { Object.assign(local, o); } },
+      onChanged: { addListener() {} }
+    }
+  };
+  w.eval(fs.readFileSync(path.join(EXT, 'lib.js'), 'utf8'));
+  w.eval(fs.readFileSync(path.join(EXT, 'content.js'), 'utf8'));
+  return { w, local };
+}
+
+test('ドライブのリスト表示（table / th / td）: 「撮影日時」列が出て、見出しで撮影日順に並び替わる', async () => {
+  const { w, local } = setupTable();
+  try {
+    await sleep(900);
+    const d = w.document;
+    const heads = [...d.querySelectorAll('#hdr > *')].map((h) => h.textContent.trim());
+    assert.deepStrictEqual(heads, ['名前', 'オーナー', '最終更新日', '撮影日時', 'ファイルサイズ', '']);
+    const cellOf = (key) => d.querySelector(`tr[data-id="${IDS[key]}"] .dpd-col`);
+    assert.strictEqual(cellOf('b').tagName, 'TD');
+    assert.strictEqual(cellOf('b').textContent.trim(), '2024/07/20 19:45');
+    assert.ok(cellOf('b').previousElementSibling.classList.contains('c-mod'));
+    const names = () => [...d.querySelectorAll('#tbl tbody tr')].map((r) => r.querySelector('.c-name').textContent.trim());
+    assert.deepStrictEqual(names(), ['old.jpg', 'new.JPG', 'noexif.jpg', 'mid.heic']);
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, 'desc');
+    assert.deepStrictEqual(names(), ['new.JPG', 'mid.heic', 'old.jpg', 'noexif.jpg']);
+    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時 ↓');
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(700);
+    assert.deepStrictEqual(names(), ['old.jpg', 'mid.heic', 'new.JPG', 'noexif.jpg']);
+    // ドライブ側の見出し（role なしの th）を押すと撮影日順をやめて元に戻る
+    d.querySelector('#hdr .h-name').click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, '');
+    assert.deepStrictEqual(names(), ['old.jpg', 'new.JPG', 'noexif.jpg', 'mid.heic']);
+    // 調査情報でもリスト表示と認識される
+    const res = await new Promise((r) => w.__dpdOnMessage({ type: 'diagnose' }, { id: 'ext' }, r));
+    assert.ok(res.info.columnsActive);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(res.info.listLayout)), { headers: 5, modIdx: 2 });
+  } finally { w.close(); }
+});

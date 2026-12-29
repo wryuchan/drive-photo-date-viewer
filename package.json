@@ -1,6 +1,6 @@
 {
   "name": "drive-photo-date-viewer",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "private": true,
   "description": "Chrome extension: sort Google Drive photos by EXIF taken date and show the date on each photo.",
   "scripts": {
