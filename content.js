@@ -336,7 +336,19 @@
       datesKnown: items.filter((x) => DPD.parseExifTime(dates.get(x.id))).length,
       columnsActive, columnsBroken, listLayout: headerRow,
       sortMenusFound: (() => { try { return findSortMenus().length; } catch (e) { return 'error'; } })(),
-      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, sample
+      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, columns: { ...colDiag },
+      sortCheck: (() => {
+        try {
+          if (!sortMode) return null;
+          const photos = items.filter((x) => DPD.isPhotoName(x.name));
+          const units = photos.map((x) => unitOf(x.el));
+          const desired = [...photos].sort((a, b) => compareForMode(a, b, sortMode)).map((x) => unitOf(x.el));
+          const dom = [...units].sort(docOrder);
+          return { domMatches: dom.every((u, i) => u === desired[i]), visualOk: visuallyOrdered(desired),
+            withDate: photos.filter((x) => DPD.parseExifTime(dates.get(x.id))).length };
+        } catch (e) { return 'error'; }
+      })(),
+      sample
     };
   }
 
@@ -642,27 +654,85 @@
     columnsActive = false;
   }
 
+  const COL_WIDTH = 150;
+  let colPlacement = 'afterMod';   // 'afterMod'（最終更新日の右）→ 見えなければ 'afterName'（名前の右）
+  let nameShrunk = false;          // 名前の列を縮めて場所を作ったか
+  const colDiag = {};
+
+  function rectOf(n) {
+    const r = n.getBoundingClientRect();
+    const left = r.left || 0, width = r.width || 0;
+    return { left: Math.round(left), right: Math.round(left + width), top: Math.round(r.top || 0), width: Math.round(width), height: Math.round(r.height || 0) };
+  }
+
+  // 列のセルの見た目を決める。ドライブの行は flex で並ぶので、幅を固定して縮まないようにする
+  function fixColStyle(c, src) {
+    let display = '';
+    try { display = getComputedStyle(src).display; } catch (e) { /* ignore */ }
+    if (display && display !== 'none') c.style.display = display;
+    c.style.flex = `0 0 ${COL_WIDTH}px`;
+    c.style.width = `${COL_WIDTH}px`;
+    c.style.minWidth = `${COL_WIDTH}px`;
+    c.style.maxWidth = `${COL_WIDTH}px`;
+    c.style.boxSizing = 'border-box';
+    c.style.overflow = 'hidden';
+    c.style.whiteSpace = 'nowrap';
+    c.style.textOverflow = 'ellipsis';
+    c.style.visibility = 'visible';
+    c.style.opacity = '';
+  }
+
+  // 行の幅の中に収まって見えているか
+  function shownIn(el, row) {
+    const r = rectOf(el), rr = rectOf(row);
+    let vis = 'visible';
+    try { vis = getComputedStyle(el).visibility; } catch (e) { /* ignore */ }
+    return r.width > 0 && r.height > 0 && vis !== 'hidden' && r.left >= rr.left - 1 && r.right <= rr.right + 1;
+  }
+
+  // 名前の列を縮められるようにして、足した列の場所を作る
+  function allowNameShrink(cells) {
+    for (const c of cells) {
+      if (!c) continue;
+      c.style.flexShrink = '1';
+      c.style.minWidth = '0';
+    }
+  }
+
+  function placeAfter(target, el) {
+    if (el.previousElementSibling !== target) target.after(el);
+  }
+
   function renderColumns() {
     if (columnsBroken || settings.showColumn === false) { if (columnsActive) removeColumns(); return; }
     const layout = findListLayout();
     if (!layout) { if (columnsActive) removeColumns(); return; }
     const { headerRow, headers, modIdx } = layout;
-    const modHeader = headers[modIdx];
+    const nameIdx = Math.max(0, headers.findIndex((h) => /^(名前|Name)/.test((h.textContent || '').trim())));
+    const anchorIdx = () => (colPlacement === 'afterName' ? nameIdx : modIdx);
 
     // 見出し
     let head = headerRow.querySelector(`.${COL_CLASS}[data-dpd-col="header"]`);
-    if (!head || head.previousElementSibling !== modHeader) {
-      if (head) head.remove();
-      head = cloneLook(modHeader, COL_HEADER_TEXT);
+    const created = !head;
+    if (!head) {
+      head = cloneLook(headers[modIdx], COL_HEADER_TEXT);
       head.setAttribute('data-dpd-col', 'header');
       head.setAttribute('role', 'columnheader');
       head.title = 'クリックで撮影日順（新しい順 ⇔ 古い順）';
       head.style.cursor = 'pointer';
-      modHeader.after(head);
-      // 形が崩れていないか確かめる（同じ高さに並んでいるか）
-      const a = modHeader.getBoundingClientRect();
-      const b = head.getBoundingClientRect();
-      if (Math.abs((b.top || 0) - (a.top || 0)) > 4 || !(b.width > 0)) {
+      fixColStyle(head, headers[modIdx]);
+    }
+    placeAfter(headers[anchorIdx()], head);
+    if (nameShrunk) allowNameShrink([headers[nameIdx]]);
+
+    if (created) {
+      // 見えているか確かめ、見えなければ置き場所や名前の列の幅を変えて試す
+      const lastDrive = headers[headers.length - 1];
+      const ok = () => shownIn(head, headerRow) && (!lastDrive || shownIn(lastDrive, headerRow) || !(rectOf(lastDrive).width > 0));
+      if (!ok()) { nameShrunk = true; allowNameShrink([headers[nameIdx]]); }
+      if (!ok()) { colPlacement = 'afterName'; placeAfter(headers[nameIdx], head); }
+      if (!ok() && !shownIn(head, headerRow)) {
+        colDiag.lastFailure = { head: rectOf(head), row: rectOf(headerRow) };
         columnsBroken = true;
         removeColumns();
         return;
@@ -675,28 +745,46 @@
     if (headLeaf.textContent !== COL_HEADER_TEXT + arrow) headLeaf.textContent = COL_HEADER_TEXT + arrow;
 
     // 各行
+    let firstRowInfo = null;
     for (const row of dataRows(headerRow)) {
       const idEl = row.matches('[data-id]') ? row : row.querySelector('[data-id]');
       if (!idEl) continue;
       const id = idEl.getAttribute('data-id');
       const cells = dataCells(row, headers.length);
-      if (cells.length <= modIdx) continue;
-      const modCell = cells[modIdx];
+      if (cells.length <= Math.max(modIdx, nameIdx)) continue;
       let cell = row.querySelector(`.${COL_CLASS}[data-dpd-col="cell"]`);
       const text = columnTextFor(id);
-      if (!cell || cell.previousElementSibling !== modCell || cell.getAttribute('data-dpd-id') !== id) {
-        if (cell) cell.remove();
-        cell = cloneLook(modCell, text || ' ');
+      if (cell && cell.getAttribute('data-dpd-id') !== id) { cell.remove(); cell = null; }
+      if (!cell) {
+        cell = cloneLook(cells[modIdx], text || ' ');
         cell.setAttribute('data-dpd-col', 'cell');
         cell.setAttribute('data-dpd-id', id);
         cell.setAttribute('role', 'gridcell');
-        modCell.after(cell);
+        fixColStyle(cell, cells[modIdx]);
       }
+      placeAfter(cells[anchorIdx()], cell);
+      if (nameShrunk) allowNameShrink([cells[nameIdx]]);
       const leaf = [...cell.querySelectorAll('*')].find((n) => n.childElementCount === 0) || cell;
       const shown = text || '—';
       if (leaf.textContent !== shown) leaf.textContent = shown;
       cell.classList.toggle('dpd-col-pending', pendingIds.has(id));
+      if (!firstRowInfo) {
+        firstRowInfo = {
+          cells: cells.length, row: rectOf(row),
+          cellWidths: cells.map((c) => rectOf(c).width), ourCell: rectOf(cell), ourCellShown: shownIn(cell, row)
+        };
+      }
     }
+    let headStyle = {};
+    try { const cs = getComputedStyle(head); headStyle = { display: cs.display, visibility: cs.visibility, overflow: getComputedStyle(headerRow).overflow }; } catch (e) { /* ignore */ }
+    Object.assign(colDiag, {
+      headerTexts: headers.map((h) => (h.textContent || '').trim().slice(0, 20)),
+      headerTags: headers.map((h) => h.tagName.toLowerCase()),
+      headerWidths: headers.map((h) => rectOf(h).width),
+      modIdx, nameIdx, placement: colPlacement, nameShrunk,
+      headerRow: rectOf(headerRow), ourHeader: rectOf(head), ourHeaderShown: shownIn(head, headerRow), headStyle,
+      firstRow: firstRowInfo
+    });
     columnsActive = true;
   }
 
