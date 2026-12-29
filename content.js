@@ -1,0 +1,415 @@
+// drive.google.com のページに入る content script。
+// 1) 写真に「撮影日」のバッジを付ける
+// 2) ドライブの並べ替えメニューに「撮影日（新しい順／古い順）」を足し、選ばれたら画面上の写真を並べ替える
+// Drive の画面構造は予告なく変わるので、想定と違う時は何もしないで終わるように作ってある。
+(function () {
+  'use strict';
+  if (window.__dpdLoaded) return;
+  window.__dpdLoaded = true;
+
+  const DPD = globalThis.DPD;
+  const BADGE_CLASS = 'dpd-badge';
+  const MENU_CLASS = 'dpd-menuitem';
+  const SCAN_DELAY_MS = 300;
+  const PAUSE_MS = 60 * 1000;
+  const SECTION_SELECTOR = '[role="grid"],[role="treegrid"],[role="table"],[role="list"],[role="listbox"],[role="rowgroup"],main';
+
+  let settings = { showBadges: true, showTime: false };
+  let sortMode = '';              // '' = ドライブの並び / 'desc' = 撮影日の新しい順 / 'asc' = 古い順
+  const dates = new Map();        // fileId -> EXIF 撮影日時（"" はなし、null は取得失敗）
+  const requested = new Set();
+  let seq = new Map();            // fileId -> 最初に見た時の順番（元の並びに戻す時に使う）
+  let seqCounter = 0;
+  let pausedUntil = 0;
+  let scanTimer = null;
+  let lastHref = location.href;
+  let observer = null;
+  let stopped = false;
+  let restorePending = false;
+
+  function alive() {
+    try { return !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; }
+  }
+
+  function shutdown() {
+    stopped = true;
+    if (observer) observer.disconnect();
+    document.querySelectorAll(`.${BADGE_CLASS}, .${MENU_CLASS}, .dpd-menu-sep, .dpd-toast`).forEach((b) => b.remove());
+  }
+
+  function send(msg) {
+    return new Promise((resolve) => {
+      if (!alive()) { shutdown(); resolve({ error: 'DEAD' }); return; }
+      try {
+        chrome.runtime.sendMessage(msg, (res) => {
+          if (chrome.runtime.lastError) { resolve({ error: 'NO_RESPONSE' }); return; }
+          resolve(res || { error: 'NO_RESPONSE' });
+        });
+      } catch (e) {
+        shutdown();
+        resolve({ error: 'DEAD' });
+      }
+    });
+  }
+
+  function scheduleScan(delay) {
+    if (stopped) return;
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => { scan().catch(() => {}); }, delay == null ? SCAN_DELAY_MS : delay);
+  }
+
+  function setSortMode(mode) {
+    if (mode !== 'asc' && mode !== 'desc') mode = '';
+    if (!mode && sortMode) restorePending = true;
+    sortMode = mode;
+    try { chrome.storage.local.set({ sortMode: mode }); } catch (e) { /* ignore */ }
+    scheduleScan(0);
+  }
+
+  // ---------- 写真の要素を集める ----------
+
+  // 要素の中から画像ファイル名を探す（文字だけの要素 → aria-label の順）
+  function findName(el) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+    let n = walker.nextNode();
+    let count = 0;
+    while (n && count < 300) {
+      if (n.childElementCount === 0 && !n.classList.contains(BADGE_CLASS)) {
+        const t = (n.textContent || '').trim();
+        if (t && DPD.isImageName(t)) return { name: t, node: n };
+      }
+      n = walker.nextNode();
+      count++;
+    }
+    const labelled = [el, ...el.querySelectorAll('[aria-label]')].slice(0, 30);
+    for (const x of labelled) {
+      const label = x.getAttribute && x.getAttribute('aria-label');
+      if (!label) continue;
+      const m = label.match(/[^\s"「」]+\.(jpe?g|jfif|heic|heif|tiff?|dng|arw|nef|orf|rw2|pef|srw|raf|cr2|cr3|png|gif|webp|bmp|avif)\b/i);
+      if (m) return { name: m[0], node: null };
+    }
+    return null;
+  }
+
+  // 並べ替えで動かす単位: 写真の要素を包むだけの入れ物（子が 1 つだけの親）まで広げる
+  function unitOf(el) {
+    let u = el;
+    for (let i = 0; i < 3; i++) {
+      const p = u.parentElement;
+      if (!p || p === document.body || p.childElementCount !== 1 || p.matches(SECTION_SELECTOR)) break;
+      u = p;
+    }
+    return u;
+  }
+
+  function collectItems() {
+    const out = [];
+    for (const el of document.querySelectorAll('[data-id]')) {
+      const id = el.getAttribute('data-id');
+      if (!DPD.isLikelyFileId(id)) continue;
+      if (el.closest(`.${BADGE_CLASS}, [role="menu"], [role="navigation"], nav, [role="tree"]`)) continue;
+      const parent = el.parentElement && el.parentElement.closest('[data-id]');
+      if (parent && parent.getAttribute('data-id') === id) continue;
+      const found = findName(el);
+      if (!found) continue;
+      if (!seq.has(id)) seq.set(id, seqCounter++);
+      out.push({ el, id, name: found.name, nameNode: found.node });
+    }
+    return out;
+  }
+
+  // ---------- 撮影日の取得 ----------
+
+  async function fetchDates(items) {
+    if (Date.now() < pausedUntil) return;
+    const need = items.filter((x) => DPD.isPhotoName(x.name) && !dates.has(x.id) && !requested.has(x.id));
+    if (!need.length) return;
+    const batch = need.slice(0, 30);
+    batch.forEach((x) => requested.add(x.id));
+    const res = await send({
+      type: 'getDates',
+      authUser: DPD.extractAuthUser(location.href),
+      items: batch.map((x) => ({ id: x.id, name: x.name }))
+    });
+    batch.forEach((x) => requested.delete(x.id));
+    if (!res || res.error === 'DEAD') return;
+    for (const [id, t] of Object.entries(res.dates || {})) dates.set(id, t);
+    if (res.error === 'SIGNED_OUT') pausedUntil = Date.now() + PAUSE_MS;
+    batch.forEach((x) => { if (!dates.has(x.id)) dates.set(x.id, null); });
+    scheduleScan(0);
+  }
+
+  // ---------- バッジ ----------
+
+  function makeBadge(id, taken) {
+    const b = document.createElement('span');
+    b.className = BADGE_CLASS;
+    b.setAttribute('data-dpd-id', id);
+    b.textContent = DPD.formatTaken(taken, settings.showTime);
+    b.title = `撮影日時: ${DPD.formatTaken(taken, true)}`;
+    return b;
+  }
+
+  function placeBadge(item, taken) {
+    const { el, id, nameNode } = item;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const rowLike = rect.width > rect.height * 3;
+    const badge = makeBadge(id, taken);
+    if (rowLike && nameNode && nameNode.parentElement) {
+      badge.classList.add('dpd-inline');
+      nameNode.insertAdjacentElement('afterend', badge);
+      return;
+    }
+    badge.classList.add(rowLike ? 'dpd-overlay-row' : 'dpd-overlay');
+    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+    el.appendChild(badge);
+  }
+
+  function renderBadges(items) {
+    document.querySelectorAll('.' + BADGE_CLASS).forEach((b) => {
+      const owner = b.closest('[data-id]');
+      if (!settings.showBadges || !owner || owner.getAttribute('data-id') !== b.getAttribute('data-dpd-id')) b.remove();
+    });
+    if (!settings.showBadges) return;
+    for (const item of items) {
+      const taken = DPD.parseExifTime(dates.get(item.id));
+      if (!taken) continue;
+      const existing = item.el.querySelector(`.${BADGE_CLASS}[data-dpd-id="${CSS.escape(item.id)}"]`);
+      if (existing) {
+        const text = DPD.formatTaken(taken, settings.showTime);
+        if (existing.textContent !== text) existing.textContent = text;
+        continue;
+      }
+      try { placeBadge(item, taken); } catch (e) { /* 画面構造が想定外なら何もしない */ }
+    }
+  }
+
+  // ---------- 並べ替え ----------
+
+  function docOrder(a, b) {
+    if (a === b) return 0;
+    return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  }
+
+  function compareForMode(a, b, mode) {
+    if (mode) {
+      const ta = DPD.parseExifTime(dates.get(a.id));
+      const tb = DPD.parseExifTime(dates.get(b.id));
+      if (ta && tb && ta.key !== tb.key) return (ta.key < tb.key ? -1 : 1) * (mode === 'asc' ? 1 : -1);
+      if (ta && !tb) return -1;
+      if (!ta && tb) return 1;
+    }
+    return (seq.get(a.id) || 0) - (seq.get(b.id) || 0);
+  }
+
+  // 写真が置かれている「席」はそのままに、席に座る写真だけを入れ替える。
+  // フォルダや写真以外のファイルの位置は動かさない。
+  function permute(items, mode) {
+    const groups = new Map();
+    for (const it of items) {
+      it.unit = unitOf(it.el);
+      const section = (it.unit.parentElement && it.unit.parentElement.closest(SECTION_SELECTOR)) || document.body;
+      if (!groups.has(section)) groups.set(section, []);
+      groups.get(section).push(it);
+    }
+    let moved = false;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const units = group.map((x) => x.unit);
+      if (new Set(units).size !== units.length) continue; // 単位が重なる時は触らない
+      const current = [...units].sort(docOrder);
+      const desired = [...group].sort((a, b) => compareForMode(a, b, mode)).map((x) => x.unit);
+      if (current.every((u, i) => u === desired[i])) continue;
+      const slots = current.map((u) => {
+        const mark = document.createComment('dpd-slot');
+        u.parentNode.insertBefore(mark, u);
+        return mark;
+      });
+      desired.forEach((u, i) => slots[i].parentNode.replaceChild(u, slots[i]));
+      moved = true;
+    }
+    return moved;
+  }
+
+  function updateToast(items) {
+    let toast = document.querySelector('.dpd-toast');
+    const photos = items.filter((x) => DPD.isPhotoName(x.name));
+    const pending = photos.filter((x) => !dates.has(x.id)).length;
+    if (!sortMode || !pending) {
+      if (toast) toast.remove();
+      return;
+    }
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.className = 'dpd-toast';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = `撮影日を読み込み中… ${photos.length - pending} / ${photos.length}`;
+  }
+
+  // ---------- 並べ替えメニューへの追加 ----------
+
+  const ITEM_ROLES = '[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="option"]';
+
+  function textOf(n) { return (n.textContent || '').replace(/\s+/g, ' ').trim(); }
+
+  function findSortMenus() {
+    const menus = [];
+    for (const menu of document.querySelectorAll('[role="menu"],[role="listbox"]')) {
+      const items = [...menu.querySelectorAll(ITEM_ROLES)].filter((x) => !x.classList.contains(MENU_CLASS));
+      const nameItem = items.find((x) => /^(名前|Name)$/.test(textOf(x)));
+      const hasModified = items.some((x) => /最終更新|Last modified|Date modified/.test(textOf(x)));
+      if (nameItem && hasModified) menus.push({ menu, nameItem, items });
+    }
+    return menus;
+  }
+
+  function closeMenu(menu) {
+    const opts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+    try {
+      menu.dispatchEvent(new KeyboardEvent('keydown', opts));
+      document.dispatchEvent(new KeyboardEvent('keydown', opts));
+    } catch (e) { /* ignore */ }
+  }
+
+  function makeMenuItem(label, mode, menu, sample) {
+    const item = document.createElement('div');
+    item.className = MENU_CLASS;
+    item.setAttribute('role', 'menuitemradio');
+    item.setAttribute('tabindex', '-1');
+    item.setAttribute('data-dpd-mode', mode);
+    item.setAttribute('aria-checked', String(sortMode === mode));
+    const check = document.createElement('span');
+    check.className = 'dpd-check';
+    check.textContent = '✓';
+    const text = document.createElement('span');
+    text.textContent = label;
+    item.append(check, text);
+    try {
+      const cs = getComputedStyle(sample);
+      item.style.fontFamily = cs.fontFamily;
+      item.style.fontSize = cs.fontSize;
+      item.style.color = cs.color;
+    } catch (e) { /* ignore */ }
+    const choose = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (ev.type !== 'click') return;
+      setSortMode(mode);
+      closeMenu(menu);
+    };
+    item.addEventListener('mousedown', choose, true);
+    item.addEventListener('mouseup', choose, true);
+    item.addEventListener('click', choose, true);
+    item.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { choose(new MouseEvent('click')); ev.preventDefault(); ev.stopPropagation(); }
+    }, true);
+    return item;
+  }
+
+  function injectMenus() {
+    for (const { menu, nameItem } of findSortMenus()) {
+      const existing = menu.querySelectorAll('.' + MENU_CLASS);
+      if (existing.length) {
+        existing.forEach((x) => x.setAttribute('aria-checked', String(sortMode === x.getAttribute('data-dpd-mode'))));
+        continue;
+      }
+      // ドライブの項目が選ばれたら、撮影日順をやめてドライブの並びに戻す
+      if (!menu.__dpdListening) {
+        menu.__dpdListening = true;
+        menu.addEventListener('click', (ev) => {
+          const hit = ev.target.closest && ev.target.closest(ITEM_ROLES);
+          if (hit && !hit.classList.contains(MENU_CLASS) && sortMode) setSortMode('');
+        }, true);
+      }
+      // 「名前」と同じグループ（並べ替えの基準）の最後に足す
+      const groupParent = nameItem.parentElement;
+      const sep = document.createElement('div');
+      sep.className = 'dpd-menu-sep';
+      sep.setAttribute('role', 'separator');
+      const newer = makeMenuItem('撮影日（新しい順）', 'desc', menu, nameItem);
+      const older = makeMenuItem('撮影日（古い順）', 'asc', menu, nameItem);
+      const siblings = [...groupParent.children].filter((c) => c.matches(ITEM_ROLES) || c.querySelector(ITEM_ROLES));
+      const last = siblings[siblings.length - 1] || nameItem;
+      last.after(sep, newer, older);
+    }
+  }
+
+  // ---------- 全体 ----------
+
+  async function scan() {
+    if (stopped || !alive()) { shutdown(); return; }
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      seq = new Map();
+      seqCounter = 0;
+      for (const [id, t] of dates) if (t === null) dates.delete(id);
+    }
+    try { injectMenus(); } catch (e) { /* メニューの形が想定外なら何もしない */ }
+    const items = collectItems();
+    renderBadges(items);
+    if (sortMode) {
+      permute(items, sortMode);
+    } else if (restorePending) {
+      restorePending = false;
+      permute(items, '');
+    }
+    updateToast(items);
+    if (items.length) await fetchDates(items);
+  }
+
+  function start() {
+    chrome.storage.sync.get({ showBadges: true, showTime: false }, (s) => {
+      if (chrome.runtime.lastError) return;
+      settings = s;
+      scheduleScan(0);
+    });
+    chrome.storage.local.get({ sortMode: '' }, (s) => {
+      if (chrome.runtime.lastError) return;
+      sortMode = s.sortMode === 'asc' || s.sortMode === 'desc' ? s.sortMode : '';
+      scheduleScan(0);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'sync') {
+        if (changes.showBadges) settings.showBadges = changes.showBadges.newValue !== false;
+        if (changes.showTime) settings.showTime = !!changes.showTime.newValue;
+      }
+      if (area === 'local' && changes.sortMode) {
+        const v = changes.sortMode.newValue;
+        const next = v === 'asc' || v === 'desc' ? v : '';
+        if (!next && sortMode) restorePending = true;
+        sortMode = next;
+      }
+      scheduleScan(0);
+    });
+    // リスト表示の列見出し（名前・最終更新など）を押したら、ドライブの並びに戻す
+    document.addEventListener('click', (ev) => {
+      const header = ev.target.closest && ev.target.closest('[role="columnheader"]');
+      if (header && sortMode) setSortMode('');
+    }, true);
+    observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        const nodes = [...m.addedNodes, ...m.removedNodes];
+        const ours = (n) => n.nodeType === 8 || (n.nodeType === 1 && n.classList &&
+          (n.classList.contains(BADGE_CLASS) || n.classList.contains('dpd-toast')));
+        if (nodes.length && nodes.every(ours)) continue;
+        scheduleScan();
+        return;
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-id'] });
+    setInterval(() => {
+      if (stopped) return;
+      if (pausedUntil && Date.now() >= pausedUntil) {
+        pausedUntil = 0;
+        scheduleScan(0);
+      } else if (location.href !== lastHref) {
+        scheduleScan(0);
+      }
+    }, 1500);
+  }
+
+  try { start(); } catch (e) { /* 何もしない */ }
+})();
