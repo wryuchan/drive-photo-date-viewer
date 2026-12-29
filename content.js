@@ -94,6 +94,13 @@
   // 並べ替えで動かす単位: 写真の要素を包むだけの入れ物（子が 1 つだけの親）まで広げる
   function unitOf(el) {
     let u = el;
+    // リスト表示で data-id が行の中の要素（名前のセルなど）に付いている時は、行ごと動かす
+    const row = el.closest('[role="row"]');
+    if (row && row !== el) {
+      const id = el.getAttribute('data-id');
+      const ids = [...row.querySelectorAll('[data-id]')].map((n) => n.getAttribute('data-id'));
+      if (ids.every((x) => x === id)) u = row;
+    }
     for (let i = 0; i < 3; i++) {
       const p = u.parentElement;
       if (!p || p === document.body || p.childElementCount !== 1 || p.matches(SECTION_SELECTOR)) break;
@@ -224,6 +231,48 @@
 
   // 写真が置かれている「席」はそのままに、席に座る写真だけを入れ替える。
   // フォルダや写真以外のファイルの位置は動かさない。
+  // 画面上の見た目の位置（上から下、左から右の読み順）
+  function visualKey(u) {
+    const r = u.getBoundingClientRect();
+    return { top: r.top || 0, left: r.left || 0, h: r.height || 0 };
+  }
+
+  function visuallyOrdered(units) {
+    const keys = units.map(visualKey);
+    if (keys.some((k) => !k.h)) return true; // 見えていない時は判定しない
+    for (let i = 1; i < keys.length; i++) {
+      const a = keys[i - 1], b = keys[i];
+      if (b.top < a.top - 2) return false;
+      if (Math.abs(b.top - a.top) <= 2 && b.left < a.left - 2) return false;
+    }
+    return true;
+  }
+
+  // 行の位置を style（top や transform）で決めている一覧向け:
+  // 見た目の「席」の位置を入れ替える
+  const POS_PROPS = ['top', 'left', 'transform', 'translate', 'insetBlockStart', 'insetInlineStart'];
+  function swapPositions(desired) {
+    const bySight = [...desired].sort((a, b) => {
+      const ka = visualKey(a), kb = visualKey(b);
+      return Math.abs(ka.top - kb.top) > 2 ? ka.top - kb.top : ka.left - kb.left;
+    });
+    const snaps = bySight.map((u) => {
+      const o = {};
+      for (const k of POS_PROPS) o[k] = u.style[k];
+      return o;
+    });
+    if (snaps.every((o) => POS_PROPS.every((k) => !o[k]))) return false; // style で位置を決めていない
+    desired.forEach((u, i) => {
+      for (const k of POS_PROPS) if (u.style[k] !== snaps[i][k]) u.style[k] = snaps[i][k];
+      u.setAttribute('data-dpd-pos', '1');
+    });
+    return true;
+  }
+
+  const diag = { lastGroups: 0, lastMoved: 0, lastVisualFix: 0, lastVisualFail: 0, lastSkippedOverlap: 0 };
+
+  // 写真が置かれている「席」はそのままに、席に座る写真だけを入れ替える。
+  // フォルダや写真以外のファイルの位置は動かさない。
   function permute(items, mode) {
     const groups = new Map();
     for (const it of items) {
@@ -233,22 +282,62 @@
       groups.get(section).push(it);
     }
     let moved = false;
+    Object.assign(diag, { lastGroups: groups.size, lastMoved: 0, lastVisualFix: 0, lastVisualFail: 0, lastSkippedOverlap: 0 });
     for (const group of groups.values()) {
       if (group.length < 2) continue;
       const units = group.map((x) => x.unit);
-      if (new Set(units).size !== units.length) continue; // 単位が重なる時は触らない
+      if (new Set(units).size !== units.length) { diag.lastSkippedOverlap++; continue; } // 単位が重なる時は触らない
       const current = [...units].sort(docOrder);
       const desired = [...group].sort((a, b) => compareForMode(a, b, mode)).map((x) => x.unit);
-      if (current.every((u, i) => u === desired[i])) continue;
-      const slots = current.map((u) => {
-        const mark = document.createComment('dpd-slot');
-        u.parentNode.insertBefore(mark, u);
-        return mark;
-      });
-      desired.forEach((u, i) => slots[i].parentNode.replaceChild(u, slots[i]));
-      moved = true;
+      if (!current.every((u, i) => u === desired[i])) {
+        const slots = current.map((u) => {
+          const mark = document.createComment('dpd-slot');
+          u.parentNode.insertBefore(mark, u);
+          return mark;
+        });
+        desired.forEach((u, i) => slots[i].parentNode.replaceChild(u, slots[i]));
+        moved = true;
+        diag.lastMoved++;
+      }
+      // 要素の順番を変えても見た目が変わらない一覧（位置を style で決めている）なら、位置を入れ替える
+      if (!visuallyOrdered(desired)) {
+        if (swapPositions(desired) && visuallyOrdered(desired)) { moved = true; diag.lastVisualFix++; }
+        else diag.lastVisualFail++;
+      }
     }
     return moved;
+  }
+
+  // 診断用: 画面の作りを、ファイル名や ID を含めずにまとめる
+  function describeLayout() {
+    const items = collectItems();
+    const desc = (n) => {
+      if (!n || n.nodeType !== 1) return null;
+      const cs = getComputedStyle(n);
+      return {
+        tag: n.tagName.toLowerCase(), role: n.getAttribute('role') || '', children: n.childElementCount,
+        hasDataId: n.hasAttribute('data-id'), display: cs.display, position: cs.position,
+        styleTop: n.style.top || '', styleTransform: n.style.transform || '', order: cs.order
+      };
+    };
+    const sample = items.slice(0, 3).map((it) => {
+      const unit = unitOf(it.el);
+      const chain = [];
+      let n = it.el;
+      for (let i = 0; i < 7 && n && n !== document.body; i++) { chain.push(desc(n)); n = n.parentElement; }
+      const r = unit.getBoundingClientRect();
+      return { unitIsEl: unit === it.el, unit: desc(unit), unitRect: [Math.round(r.top), Math.round(r.left), Math.round(r.height)], chain };
+    });
+    const headerRow = (() => { try { const l = findListLayout(); return l ? { headers: l.headers.length, modIdx: l.modIdx } : null; } catch (e) { return 'error'; } })();
+    return {
+      version: chrome.runtime.getManifest().version,
+      view: location.pathname.replace(/[A-Za-z0-9_-]{20,}/g, '<id>'),
+      sortMode, items: items.length, photos: items.filter((x) => DPD.isPhotoName(x.name)).length,
+      datesKnown: items.filter((x) => DPD.parseExifTime(dates.get(x.id))).length,
+      columnsActive, columnsBroken, listLayout: headerRow,
+      sortMenusFound: (() => { try { return findSortMenus().length; } catch (e) { return 'error'; } })(),
+      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, sample
+    };
   }
 
   // 撮影日を読み込み中の写真（リストの列やボタンの表示にも使う）
@@ -642,6 +731,11 @@
       }
       if (header && sortMode) setSortMode('');
     }, true);
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (sender.id !== chrome.runtime.id || !msg || msg.type !== 'diagnose') return false;
+      try { sendResponse({ ok: true, info: describeLayout() }); } catch (e) { sendResponse({ ok: false, error: String(e) }); }
+      return false;
+    });
     observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         const nodes = [...m.addedNodes, ...m.removedNodes];
@@ -656,7 +750,7 @@
         return;
       }
     });
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded'] });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded', 'style'] });
     setInterval(() => {
       if (stopped) return;
       if (pausedUntil && Date.now() >= pausedUntil) {

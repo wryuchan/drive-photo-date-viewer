@@ -48,7 +48,7 @@ function setup({ url, respond, stored = {} }) {
   const local = { ...stored };
   const changeListeners = [];
   w.chrome = {
-    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { sent.push(msg); setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
+    runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: 'test' }), onMessage: { addListener(fn) { w.__dpdOnMessage = fn; } }, sendMessage(msg, cb) { sent.push(msg); setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
     storage: {
       sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
       local: {
@@ -217,9 +217,10 @@ test('写真をクリックしてドライブが一覧を描き直しても、�
 });
 
 // リスト表示の模擬ページ（見出し行と、行ごとのセル）
-function setupList({ stored = {}, respond = okRespond } = {}) {
-  const row = (key, name, mod) => `<div role="row" data-id="${IDS[key]}" data-w="900" data-h="48">
-      <div role="gridcell" class="c-name"><span>${name}</span></div>
+function setupList({ stored = {}, respond = okRespond, absolute = false, idOnCell = false } = {}) {
+  let rowIndex = 0;
+  const row = (key, name, mod) => `<div role="row" ${idOnCell ? '' : `data-id="${IDS[key]}"`} data-w="900" data-h="48"${absolute ? ` style="position: absolute; top: ${48 * rowIndex++}px"` : ''}>
+      <div role="gridcell" class="c-name"${idOnCell ? ` data-id="${IDS[key]}"` : ''}><span>${name}</span></div>
       <div role="gridcell" class="c-owner"><span>自分</span></div>
       <div role="gridcell" class="c-mod" jsaction="click:abc"><span>${mod}</span><span>自分</span></div>
       <div role="gridcell" class="c-size"><span>1 MB</span></div>
@@ -240,14 +241,21 @@ function setupList({ stored = {}, respond = okRespond } = {}) {
   const w = dom.window;
   w.Element.prototype.getBoundingClientRect = function () {
     const el = this.closest('[data-w]');
-    return { width: el ? Number(el.dataset.w) : 0, height: el ? Number(el.dataset.h) : 0, top: 0 };
+    if (!el) return { width: 0, height: 0, top: 0, left: 0 };
+    // 位置を style で決めている行はその値、それ以外は要素の順番から高さを積む
+    let top = 0;
+    if (el.id !== 'hdr') {
+      if (el.style.top) top = 40 + parseFloat(el.style.top);
+      else top = 40 + 48 * [...el.parentElement.children].filter((c) => c.id !== 'hdr').indexOf(el);
+    }
+    return { width: Number(el.dataset.w), height: Number(el.dataset.h), top, left: 0 };
   };
   w.CSS = w.CSS || {};
   w.CSS.escape = (s) => s;
   const local = { ...stored };
   const listeners = [];
   w.chrome = {
-    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
+    runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: 'test' }), onMessage: { addListener(fn) { w.__dpdOnMessage = fn; } }, sendMessage(msg, cb) { setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
     storage: {
       sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
       local: { get(def, cb) { setTimeout(() => cb({ ...def, ...local }), 0); }, set(o) { Object.assign(local, o); } },
@@ -339,5 +347,68 @@ test('読み込み中: リスト表示では「撮影日時」列に「読み込
     assert.ok(!cellOf('b').classList.contains('dpd-col-pending'));
     assert.ok(!d.querySelector('#hdr .dpd-col').classList.contains('dpd-col-loading'));
     assert.strictEqual(d.querySelector('.dpd-toast'), null);
+  } finally { w.close(); }
+});
+
+// 見た目の並び（上から順）での名前
+function visualNames(d) {
+  const rows = [...d.querySelectorAll('#list [role="row"]')].filter((r) => r.id !== 'hdr');
+  return rows.map((r) => ({ r, top: r.getBoundingClientRect().top }))
+    .sort((a, b) => a.top - b.top).map((x) => x.r.querySelector('.c-name').textContent.trim());
+}
+
+test('リスト表示: 行の位置を style で決めている一覧でも、見た目が撮影日順になる', async () => {
+  const { w, local } = setupList({ absolute: true });
+  try {
+    await sleep(900);
+    const d = w.document;
+    assert.deepStrictEqual(visualNames(d), ['フォルダ', 'old.jpg', 'new.JPG', 'noexif.jpg']);
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(700);
+    assert.strictEqual(local.sortMode, 'desc');
+    assert.deepStrictEqual(visualNames(d), ['フォルダ', 'new.JPG', 'old.jpg', 'noexif.jpg']);
+    // ドライブが位置を書き戻しても、すぐ直す
+    const rows = [...d.querySelectorAll('#list [role="row"]')].filter((r) => r.id !== 'hdr');
+    const byName = (n) => rows.find((r) => r.querySelector('.c-name').textContent.trim() === n);
+    byName('old.jpg').style.top = '48px';
+    byName('new.JPG').style.top = '96px';
+    await new Promise((r) => w.setTimeout(r, 0));
+    assert.deepStrictEqual(visualNames(d), ['フォルダ', 'new.JPG', 'old.jpg', 'noexif.jpg']);
+    // 元に戻す
+    d.querySelector('#hdr .h-mod').click();
+    await sleep(700);
+    assert.deepStrictEqual(visualNames(d), ['フォルダ', 'old.jpg', 'new.JPG', 'noexif.jpg']);
+  } finally { w.close(); }
+});
+
+test('リスト表示: data-id が行の中のセルに付いていても、行ごと並び替わる', async () => {
+  const { w, local } = setupList({ idOnCell: true, stored: { sortMode: 'desc' } });
+  try {
+    await sleep(900);
+    const d = w.document;
+    const rows = [...d.querySelectorAll('#list [role="row"]')].filter((r) => r.id !== 'hdr');
+    // 名前と最終更新日が同じ行のまま動いている
+    const pairs = rows.map((r) => [r.querySelector('.c-name').textContent.trim(), r.querySelector('.c-mod span').textContent.trim()]);
+    assert.deepStrictEqual(pairs, [['フォルダ', '2024/01/01'], ['new.JPG', '2024/03/03'], ['old.jpg', '2024/02/02'], ['noexif.jpg', '2024/04/04']]);
+    assert.strictEqual(local.sortMode, 'desc');
+  } finally { w.close(); }
+});
+
+test('調査用の情報にはファイル名や ID が入らない', async () => {
+  const { w } = setupList({ absolute: true, stored: { sortMode: 'desc' } });
+  try {
+    await sleep(900);
+    const res = await new Promise((r) => w.__dpdOnMessage({ type: 'diagnose' }, { id: 'ext' }, r));
+    assert.ok(res.ok);
+    const text = JSON.stringify(res.info);
+    for (const n of ['old.jpg', 'new.JPG', 'noexif.jpg', 'フォルダ', ...Object.values(IDS), '1FolderXXXXXXXXXXXXXXXXXXXXXXXXX']) {
+      assert.ok(!text.includes(n), `${n} が入っていない`);
+    }
+    assert.strictEqual(res.info.items, 3);
+    assert.strictEqual(res.info.sortMode, 'desc');
+    assert.ok(res.info.columnsActive);
+    assert.strictEqual(res.info.sample[0].unit.position, 'absolute');
+    // ほかの拡張機能からの問い合わせには答えない
+    assert.strictEqual(w.__dpdOnMessage({ type: 'diagnose' }, { id: 'other' }, () => {}), false);
   } finally { w.close(); }
 });

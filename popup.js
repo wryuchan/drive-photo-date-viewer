@@ -15,6 +15,23 @@
     $('showTime').addEventListener('change', () => chrome.storage.sync.set({ showTime: $('showTime').checked }));
     $('showColumn').checked = sync.showColumn !== false;
     $('showColumn').addEventListener('change', () => chrome.storage.sync.set({ showColumn: $('showColumn').checked }));
+    $('diag').addEventListener('click', async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab) { $('diagMsg').textContent = 'タブが見つかりませんでした。'; return; }
+      chrome.tabs.sendMessage(tab.id, { type: 'diagnose' }, async (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          $('diagMsg').textContent = 'ドライブのタブで押してください（ドライブのタブを再読み込みしてから、もう一度）。';
+          return;
+        }
+        const text = JSON.stringify(res.info);
+        try {
+          await navigator.clipboard.writeText(text);
+          $('diagMsg').textContent = 'コピーしました。チャットに貼り付けて送ってください。';
+        } catch (e) {
+          $('diagMsg').textContent = text;
+        }
+      });
+    });
     $('clear').addEventListener('click', () => {
       chrome.runtime.sendMessage({ type: 'clearCache' }, (res) => {
         $('msg').textContent = chrome.runtime.lastError ? '消せませんでした' : `${(res && res.removed) || 0} 件消しました`;
