@@ -19,6 +19,9 @@ function setup({ url, respond, stored = {} }) {
   // グリッドは「行ごとの入れ物」に分かれている形にしておく（行をまたいだ入れ替えも確かめる）
   const dom = new JSDOM(`<!doctype html><body>
     <nav><div data-id="${IDS.x}" data-w="200" data-h="30"><span>nav.jpg</span></div></nav>
+    <div class="toolbar"><div role="button" aria-haspopup="menu" id="sortbtn"><span class="lbl">名前</span><span>↑</span></div>
+      <div role="button" aria-haspopup="menu" id="newbtn"><span>新規</span></div></div>
+    <div role="row"><div role="columnheader" id="colname">名前</div><div role="columnheader">最終更新日</div></div>
     <div role="grid" id="grid">
       <div class="row">${tile('f', 'フォルダ')}${tile('a', 'old.jpg')}</div>
       <div class="row">${tile('p', 'memo.pdf')}${tile('d', 'noexif.jpg')}</div>
@@ -55,6 +58,7 @@ function setup({ url, respond, stored = {} }) {
       onChanged: { addListener(fn) { changeListeners.push(fn); } }
     }
   };
+  w.__dpdTestStorageChange = (changes, area) => changeListeners.forEach((fn) => fn(changes, area));
   w.eval(fs.readFileSync(path.join(EXT, 'lib.js'), 'utf8'));
   w.eval(fs.readFileSync(path.join(EXT, 'content.js'), 'utf8'));
   const order = () => [...w.document.querySelectorAll('#grid [data-id]')].map((e) => e.textContent.replace(/\d{4}\/\d\d\/\d\d/, '').trim());
@@ -105,10 +109,24 @@ test('撮影日（新しい順）→（古い順）→ ドライブの項目で�
     // フォルダと PDF の席はそのまま、写真だけが撮影日順（撮影日なしは後ろ）
     assert.deepStrictEqual(order(), ['フォルダ', 'new.JPG', 'memo.pdf', 'mid.heic', 'old.jpg', 'noexif.jpg']);
     assert.strictEqual(d.querySelector('.dpd-menuitem[data-dpd-mode="desc"]').getAttribute('aria-checked'), 'true');
+    // 並べ替えボタンの表示が「撮影日（新しい順）」になる（列見出しや他のボタンは変えない）
+    const lbl = () => d.querySelector('#sortbtn .lbl').textContent;
+    assert.strictEqual(lbl(), '撮影日（新しい順）');
+    assert.strictEqual(d.getElementById('colname').textContent, '名前');
+    assert.strictEqual(d.querySelector('#newbtn span').textContent, '新規');
+    // ドライブが描き直して「名前」に戻しても、また書き換える
+    d.querySelector('#sortbtn .lbl').textContent = '名前';
+    await sleep(600);
+    assert.strictEqual(lbl(), '撮影日（新しい順）');
+    // 要素ごと作り直された場合も
+    d.querySelector('#sortbtn').innerHTML = '<span class="lbl">名前</span><span>↑</span>';
+    await sleep(600);
+    assert.strictEqual(lbl(), '撮影日（新しい順）');
 
     d.querySelector('.dpd-menuitem[data-dpd-mode="asc"]').click();
     await sleep(600);
     assert.deepStrictEqual(order(), ['フォルダ', 'old.jpg', 'memo.pdf', 'mid.heic', 'new.JPG', 'noexif.jpg']);
+    assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '撮影日（古い順）');
 
     // ドライブ側で新しく読み込まれた写真も並びに入る
     const row = d.createElement('div');
@@ -119,10 +137,12 @@ test('撮影日（新しい順）→（古い順）→ ドライブの項目で�
     await sleep(900);
     assert.deepStrictEqual(order(), ['フォルダ', 'late.jpg', 'memo.pdf', 'old.jpg', 'mid.heic', 'new.JPG', 'noexif.jpg']);
 
-    // ドライブの「最終更新日」を選ぶと撮影日順をやめ、元の並びに戻す
+    // ドライブの「最終更新日」を選ぶと撮影日順をやめ、元の並びに戻す（ボタンの表示はドライブが書いた物を残す）
+    d.getElementById('m-mod').addEventListener('click', () => { d.querySelector('#sortbtn .lbl').textContent = '最終更新日'; });
     d.getElementById('m-mod').click();
     await sleep(600);
     assert.strictEqual(local.sortMode, '');
+    assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '最終更新日');
     assert.deepStrictEqual(order(), ['フォルダ', 'old.jpg', 'memo.pdf', 'noexif.jpg', 'new.JPG', 'mid.heic', 'late.jpg']);
     // バッジは付いたまま
     assert.ok(d.querySelector(`[data-id="${IDS.b}"] .dpd-badge`));
@@ -148,5 +168,18 @@ test('サインアウト中は何も付けず、問い合わせを繰り返さ�
     await sleep(1500);
     assert.strictEqual(w.document.querySelectorAll('.dpd-badge').length, 0);
     assert.strictEqual(sent.filter((m) => m.type === 'getDates').length, 1);
+  } finally { w.close(); }
+});
+
+test('アイコンの画面から元に戻した時は、ボタンの表示も元の「名前」に戻る', async () => {
+  const { w, local } = setup({ url: 'https://drive.google.com/drive/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', stored: { sortMode: 'asc' }, respond: okRespond });
+  try {
+    await sleep(700);
+    const d = w.document;
+    assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '撮影日（古い順）');
+    w.__dpdTestStorageChange({ sortMode: { newValue: '' } }, 'local');
+    await sleep(500);
+    assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '名前');
+    assert.strictEqual(d.querySelectorAll('[data-dpd-orig-label]').length, 0);
   } finally { w.close(); }
 });

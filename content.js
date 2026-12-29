@@ -310,7 +310,9 @@
   }
 
   function injectMenus() {
-    for (const { menu, nameItem } of findSortMenus()) {
+    const menus = findSortMenus();
+    if (menus.length) rememberOpenTrigger();
+    for (const { menu, nameItem } of menus) {
       const existing = menu.querySelectorAll('.' + MENU_CLASS);
       if (existing.length) {
         existing.forEach((x) => x.setAttribute('aria-checked', String(sortMode === x.getAttribute('data-dpd-mode'))));
@@ -337,6 +339,72 @@
     }
   }
 
+  // ---------- 並べ替えボタンの表示 ----------
+  // 撮影日順の間は、ドライブの並べ替えボタン（「名前」などと表示される所）を「撮影日（…）」に書き換える。
+  // ドライブが描き直して元の文字に戻しても、見つけ次第また書き換える。
+  const FIELD_RE = /^(名前|最終更新|最終更新日|自分が最終更新した日|自分による最終更新|自分が最後に開いた日|最終閲覧日|最終閲覧|共有日|Name|Last modified|Last modified by me|Last opened by me|Date modified|Date opened)$/;
+  const LABEL_ATTR = 'data-dpd-orig-label';
+  const sortTriggers = new Set();
+
+  function labelFor(mode) { return mode === 'asc' ? '撮影日（古い順）' : '撮影日（新しい順）'; }
+
+  function rememberOpenTrigger() {
+    for (const t of document.querySelectorAll('[aria-expanded="true"]')) {
+      if (t.closest('[role="menu"],[role="tree"],nav,[role="navigation"]')) continue;
+      sortTriggers.add(t);
+    }
+  }
+
+  function triggerCandidates() {
+    const out = new Set();
+    for (const t of sortTriggers) if (t.isConnected) out.add(t); else sortTriggers.delete(t);
+    for (const t of document.querySelectorAll('[aria-haspopup]:not([aria-haspopup="false"])')) {
+      if (t.closest('[role="menu"],[role="tree"],nav,[role="navigation"],[role="dialog"]')) continue;
+      out.add(t);
+    }
+    return out;
+  }
+
+  function fieldLeaves(root) {
+    const leaves = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let n = walker.currentNode;
+    let count = 0;
+    while (n && count < 60) {
+      if (n.childElementCount === 0 && !n.classList.contains(MENU_CLASS)) {
+        const t = (n.textContent || '').trim();
+        if (FIELD_RE.test(t) || n.hasAttribute(LABEL_ATTR)) leaves.push(n);
+      }
+      n = walker.nextNode();
+      count++;
+    }
+    return leaves;
+  }
+
+  function relabelTriggers() {
+    const wanted = sortMode ? labelFor(sortMode) : '';
+    if (sortMode) {
+      for (const t of triggerCandidates()) {
+        for (const leaf of fieldLeaves(t)) {
+          const text = (leaf.textContent || '').trim();
+          if (text === wanted) continue;
+          if (FIELD_RE.test(text)) {
+            leaf.setAttribute(LABEL_ATTR, text);
+            leaf.textContent = wanted;
+          } else if (/^撮影日（/.test(text)) {
+            leaf.textContent = wanted; // 新しい順 ⇔ 古い順の切り替え
+          }
+        }
+      }
+    } else {
+      for (const leaf of document.querySelectorAll(`[${LABEL_ATTR}]`)) {
+        // ドライブが別の項目名に書き換えていたら、そちらを優先して触らない
+        if (/^撮影日（/.test((leaf.textContent || '').trim())) leaf.textContent = leaf.getAttribute(LABEL_ATTR);
+        leaf.removeAttribute(LABEL_ATTR);
+      }
+    }
+  }
+
   // ---------- 全体 ----------
 
   async function scan() {
@@ -348,6 +416,7 @@
       for (const [id, t] of dates) if (t === null) dates.delete(id);
     }
     try { injectMenus(); } catch (e) { /* メニューの形が想定外なら何もしない */ }
+    try { relabelTriggers(); } catch (e) { /* ボタンの形が想定外なら何もしない */ }
     const items = collectItems();
     renderBadges(items);
     if (sortMode) {
@@ -399,7 +468,7 @@
         return;
       }
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-id'] });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded'] });
     setInterval(() => {
       if (stopped) return;
       if (pausedUntil && Date.now() >= pausedUntil) {
