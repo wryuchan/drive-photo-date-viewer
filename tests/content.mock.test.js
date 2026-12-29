@@ -215,3 +215,90 @@ test('写真をクリックしてドライブが一覧を描き直しても、�
     assert.strictEqual(d.querySelector('#sortbtn .lbl').textContent, '撮影日（新しい順）');
   } finally { w.close(); }
 });
+
+// リスト表示の模擬ページ（見出し行と、行ごとのセル）
+function setupList({ stored = {} } = {}) {
+  const row = (key, name, mod) => `<div role="row" data-id="${IDS[key]}" data-w="900" data-h="48">
+      <div role="gridcell" class="c-name"><span>${name}</span></div>
+      <div role="gridcell" class="c-owner"><span>自分</span></div>
+      <div role="gridcell" class="c-mod" jsaction="click:abc"><span>${mod}</span><span>自分</span></div>
+      <div role="gridcell" class="c-size"><span>1 MB</span></div>
+    </div>`;
+  const dom = new JSDOM(`<!doctype html><body>
+    <div role="grid" id="list">
+      <div role="row" id="hdr" data-w="900" data-h="40">
+        <div role="columnheader" class="h-name"><span>名前</span><svg></svg></div>
+        <div role="columnheader" class="h-owner"><span>オーナー</span></div>
+        <div role="columnheader" class="h-mod" jsaction="click:sort"><span>最終更新日</span></div>
+        <div role="columnheader" class="h-size"><span>ファイルサイズ</span></div>
+      </div>
+      ${row('f', 'フォルダ', '2024/01/01')}
+      ${row('a', 'old.jpg', '2024/02/02')}
+      ${row('b', 'new.JPG', '2024/03/03')}
+      ${row('d', 'noexif.jpg', '2024/04/04')}
+    </div></body>`, { url: 'https://drive.google.com/drive/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  w.Element.prototype.getBoundingClientRect = function () {
+    const el = this.closest('[data-w]');
+    return { width: el ? Number(el.dataset.w) : 0, height: el ? Number(el.dataset.h) : 0, top: 0 };
+  };
+  w.CSS = w.CSS || {};
+  w.CSS.escape = (s) => s;
+  const local = { ...stored };
+  const listeners = [];
+  w.chrome = {
+    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { setTimeout(() => cb(okRespond(msg)), 0); } },
+    storage: {
+      sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
+      local: { get(def, cb) { setTimeout(() => cb({ ...def, ...local }), 0); }, set(o) { Object.assign(local, o); } },
+      onChanged: { addListener(fn) { listeners.push(fn); } }
+    }
+  };
+  w.eval(fs.readFileSync(path.join(EXT, 'lib.js'), 'utf8'));
+  w.eval(fs.readFileSync(path.join(EXT, 'content.js'), 'utf8'));
+  return { w, local };
+}
+
+test('リスト表示: 「最終更新日」の右に「撮影日時」の列が入る', async () => {
+  const { w, local } = setupList();
+  try {
+    await sleep(900);
+    const d = w.document;
+    const heads = [...d.querySelectorAll('#hdr [role="columnheader"]')].map((h) => h.textContent.trim());
+    assert.deepStrictEqual(heads, ['名前', 'オーナー', '最終更新日', '撮影日時', 'ファイルサイズ']);
+    const head = d.querySelector('#hdr .dpd-col');
+    assert.ok(head.classList.contains('h-mod'), '見た目は最終更新日の見出しを写す');
+    assert.strictEqual(head.getAttribute('jsaction'), null, 'ドライブの動きは写さない');
+    assert.strictEqual(head.querySelector('svg'), null);
+    const cellOf = (key) => d.querySelector(`[data-id="${IDS[key]}"] .dpd-col`);
+    assert.strictEqual(cellOf('b').textContent.trim(), '2024/07/20 19:45');
+    assert.strictEqual(cellOf('a').textContent.trim(), '2019/03/01 08:00');
+    assert.strictEqual(cellOf('d').textContent.trim(), '—');
+    assert.strictEqual(cellOf('f').textContent.trim(), '—');
+    assert.ok(cellOf('b').previousElementSibling.classList.contains('c-mod'));
+    assert.strictEqual(cellOf('b').getAttribute('jsaction'), null);
+    // 列が出ている行には、名前の横のバッジは付けない
+    assert.strictEqual(d.querySelectorAll('#list .dpd-badge').length, 0);
+    // 行が描き直されてセルが消えても、すぐ戻る
+    const rowB = d.querySelector(`[data-id="${IDS.b}"]`);
+    rowB.innerHTML = '<div role="gridcell" class="c-name"><span>new.JPG</span></div><div role="gridcell"><span>自分</span></div><div role="gridcell" class="c-mod"><span>2024/03/03</span></div><div role="gridcell"><span>1 MB</span></div>';
+    await new Promise((r) => w.setTimeout(r, 0));
+    assert.strictEqual(cellOf('b').textContent.trim(), '2024/07/20 19:45');
+    // 見出しを押すと撮影日順（新しい順 → 古い順）
+    head.click();
+    await sleep(600);
+    assert.strictEqual(local.sortMode, 'desc');
+    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時 ↓');
+    const names = () => [...d.querySelectorAll('#list [data-id]')].map((r) => r.querySelector('.c-name').textContent.trim());
+    assert.deepStrictEqual(names(), ['フォルダ', 'new.JPG', 'old.jpg', 'noexif.jpg']);
+    d.querySelector('#hdr .dpd-col').click();
+    await sleep(600);
+    assert.strictEqual(local.sortMode, 'asc');
+    assert.deepStrictEqual(names(), ['フォルダ', 'old.jpg', 'new.JPG', 'noexif.jpg']);
+    // ドライブの見出し（最終更新日）を押すと撮影日順をやめる
+    d.querySelector('#hdr .h-mod').click();
+    await sleep(600);
+    assert.strictEqual(local.sortMode, '');
+    assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時');
+  } finally { w.close(); }
+});

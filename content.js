@@ -14,7 +14,7 @@
   const PAUSE_MS = 60 * 1000;
   const SECTION_SELECTOR = '[role="grid"],[role="treegrid"],[role="table"],[role="list"],[role="listbox"],[role="rowgroup"],main';
 
-  let settings = { showBadges: true, showTime: false };
+  let settings = { showBadges: true, showTime: false, showColumn: true };
   let sortMode = '';              // '' = ドライブの並び / 'desc' = 撮影日の新しい順 / 'asc' = 古い順
   const dates = new Map();        // fileId -> EXIF 撮影日時（"" はなし、null は取得失敗）
   const requested = new Set();
@@ -34,7 +34,7 @@
   function shutdown() {
     stopped = true;
     if (observer) observer.disconnect();
-    document.querySelectorAll(`.${BADGE_CLASS}, .${MENU_CLASS}, .dpd-menu-sep, .dpd-toast`).forEach((b) => b.remove());
+    document.querySelectorAll(`.${BADGE_CLASS}, .${MENU_CLASS}, .dpd-menu-sep, .dpd-toast, .dpd-col`).forEach((b) => b.remove());
   }
 
   function send(msg) {
@@ -188,6 +188,12 @@
     for (const item of items) {
       const taken = DPD.parseExifTime(dates.get(item.id));
       if (!taken) continue;
+      // リスト表示で「撮影日時」列が出ている行には、名前の横のバッジは付けない
+      const rowEl = item.el.closest('[role="row"]') || item.el;
+      if (columnsActive && rowEl.querySelector(`.${COL_CLASS}[data-dpd-col="cell"]`)) {
+        rowEl.querySelectorAll('.' + BADGE_CLASS).forEach((b) => b.remove());
+        continue;
+      }
       const existing = item.el.querySelector(`.${BADGE_CLASS}[data-dpd-id="${CSS.escape(item.id)}"]`);
       if (existing) {
         const text = DPD.formatTaken(taken, settings.showTime);
@@ -424,8 +430,8 @@
 
   function quickResort() {
     if (stopped || !sortMode || Date.now() < quickPausedUntil) return;
-    if (location.href !== lastHref) return; // 画面が変わった時は通常の処理に任せる
     try {
+      if (location.href !== lastHref) return; // 画面が変わった時は通常の処理に任せる
       const moved = permute(collectItems(), sortMode);
       relabelTriggers();
       if (moved) {
@@ -435,6 +441,127 @@
         if (quickTimes.length > 15) quickPausedUntil = now + 5000;
       }
     } catch (e) { /* 想定外の画面構造なら何もしない */ }
+  }
+
+  // ---------- リスト表示の「撮影日時」列 ----------
+  // リスト表示の見出し行で「最終更新日」の列を見つけ、そのすぐ右に「撮影日時」の列を足す。
+  // 見出しも各行のセルも、ドライブの同じ列の要素を写して作るので、幅や文字の見た目がそろう。
+  // 足した結果、列が折り返すなど形が崩れたら、列はやめて名前の横のバッジ表示に戻す。
+  const COL_CLASS = 'dpd-col';
+  const COL_HEADER_TEXT = '撮影日時';
+  const MODIFIED_RE = /最終更新|Last modified|Date modified/;
+  let columnsBroken = false;
+  let columnsActive = false;
+
+  function visible(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  // ドライブの要素を写す。動きを持たせる属性はすべて外し、見た目（class と style）だけ残す。
+  function cloneLook(src, text) {
+    const c = src.cloneNode(true);
+    for (const n of [c, ...c.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) if (a.name !== 'class' && a.name !== 'style') n.removeAttribute(a.name);
+    }
+    c.querySelectorAll('svg, img, button, [role="button"], input').forEach((n) => n.remove());
+    const leaves = [...c.querySelectorAll('*')].filter((n) => n.childElementCount === 0 && (n.textContent || '').trim());
+    if (leaves.length) {
+      leaves[0].textContent = text;
+      leaves.slice(1).forEach((n) => { n.textContent = ''; });
+    } else {
+      c.textContent = text;
+    }
+    c.classList.add(COL_CLASS);
+    return c;
+  }
+
+  // 見出し行と「最終更新日」の列の位置を探す
+  function findListLayout() {
+    for (const headerRow of document.querySelectorAll('[role="row"]')) {
+      if (headerRow.closest('[role="menu"],[role="dialog"]')) continue;
+      const headers = [...headerRow.querySelectorAll('[role="columnheader"]')].filter((h) => !h.classList.contains(COL_CLASS));
+      if (headers.length < 2) continue;
+      const modIdx = headers.findIndex((h) => MODIFIED_RE.test((h.textContent || '').trim()));
+      if (modIdx < 0) continue;
+      if (!visible(headers[modIdx])) continue;
+      const scope = headerRow.closest('[role="grid"],[role="treegrid"],[role="table"]') || headerRow.parentElement;
+      return { headerRow, headers, modIdx, scope };
+    }
+    return null;
+  }
+
+  function dataCells(row) {
+    return [...row.querySelectorAll('[role="gridcell"],[role="cell"]')]
+      .filter((c) => !c.classList.contains(COL_CLASS) && c.parentElement && !c.parentElement.closest('[role="gridcell"],[role="cell"]'));
+  }
+
+  function columnTextFor(id) {
+    const t = dates.has(id) ? DPD.parseExifTime(dates.get(id)) : null;
+    if (t) return DPD.formatTaken(t, true);
+    return '';
+  }
+
+  function removeColumns() {
+    document.querySelectorAll('.' + COL_CLASS).forEach((n) => n.remove());
+    columnsActive = false;
+  }
+
+  function renderColumns() {
+    if (columnsBroken || settings.showColumn === false) { if (columnsActive) removeColumns(); return; }
+    const layout = findListLayout();
+    if (!layout) { if (columnsActive) removeColumns(); return; }
+    const { headerRow, headers, modIdx, scope } = layout;
+    const modHeader = headers[modIdx];
+
+    // 見出し
+    let head = headerRow.querySelector(`.${COL_CLASS}[data-dpd-col="header"]`);
+    if (!head || head.previousElementSibling !== modHeader) {
+      if (head) head.remove();
+      head = cloneLook(modHeader, COL_HEADER_TEXT);
+      head.setAttribute('data-dpd-col', 'header');
+      head.setAttribute('role', 'columnheader');
+      head.title = 'クリックで撮影日順（新しい順 ⇔ 古い順）';
+      head.style.cursor = 'pointer';
+      modHeader.after(head);
+      // 形が崩れていないか確かめる（同じ高さに並んでいるか）
+      const a = modHeader.getBoundingClientRect();
+      const b = head.getBoundingClientRect();
+      if (Math.abs((b.top || 0) - (a.top || 0)) > 4 || !(b.width > 0)) {
+        columnsBroken = true;
+        removeColumns();
+        return;
+      }
+    }
+    head.classList.toggle('dpd-col-active', !!sortMode);
+    const arrow = sortMode === 'asc' ? ' ↑' : sortMode === 'desc' ? ' ↓' : '';
+    const headLeaf = [...head.querySelectorAll('*')].find((n) => n.childElementCount === 0 && (n.textContent || '').trim()) || head;
+    if (headLeaf.textContent !== COL_HEADER_TEXT + arrow) headLeaf.textContent = COL_HEADER_TEXT + arrow;
+
+    // 各行
+    for (const row of scope.querySelectorAll('[role="row"]')) {
+      if (row === headerRow) continue;
+      const idEl = row.matches('[data-id]') ? row : row.querySelector('[data-id]');
+      if (!idEl) continue;
+      const id = idEl.getAttribute('data-id');
+      const cells = dataCells(row);
+      if (cells.length <= modIdx) continue;
+      const modCell = cells[modIdx];
+      let cell = row.querySelector(`.${COL_CLASS}[data-dpd-col="cell"]`);
+      const text = columnTextFor(id);
+      if (!cell || cell.previousElementSibling !== modCell || cell.getAttribute('data-dpd-id') !== id) {
+        if (cell) cell.remove();
+        cell = cloneLook(modCell, text || ' ');
+        cell.setAttribute('data-dpd-col', 'cell');
+        cell.setAttribute('data-dpd-id', id);
+        cell.setAttribute('role', 'gridcell');
+        modCell.after(cell);
+      }
+      const leaf = [...cell.querySelectorAll('*')].find((n) => n.childElementCount === 0) || cell;
+      const shown = text || '—';
+      if (leaf.textContent !== shown) leaf.textContent = shown;
+    }
+    columnsActive = true;
   }
 
   // ---------- 全体 ----------
@@ -450,6 +577,7 @@
     try { injectMenus(); } catch (e) { /* メニューの形が想定外なら何もしない */ }
     try { relabelTriggers(); } catch (e) { /* ボタンの形が想定外なら何もしない */ }
     const items = collectItems();
+    try { renderColumns(); } catch (e) { /* 想定外の画面構造なら何もしない */ }
     renderBadges(items);
     if (sortMode) {
       permute(items, sortMode);
@@ -462,7 +590,7 @@
   }
 
   function start() {
-    chrome.storage.sync.get({ showBadges: true, showTime: false }, (s) => {
+    chrome.storage.sync.get({ showBadges: true, showTime: false, showColumn: true }, (s) => {
       if (chrome.runtime.lastError) return;
       settings = s;
       scheduleScan(0);
@@ -476,6 +604,7 @@
       if (area === 'sync') {
         if (changes.showBadges) settings.showBadges = changes.showBadges.newValue !== false;
         if (changes.showTime) settings.showTime = !!changes.showTime.newValue;
+        if (changes.showColumn) settings.showColumn = changes.showColumn.newValue !== false;
       }
       if (area === 'local' && changes.sortMode) {
         const v = changes.sortMode.newValue;
@@ -488,17 +617,24 @@
     // リスト表示の列見出し（名前・最終更新など）を押したら、ドライブの並びに戻す
     document.addEventListener('click', (ev) => {
       const header = ev.target.closest && ev.target.closest('[role="columnheader"]');
+      if (header && header.classList.contains(COL_CLASS)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setSortMode(sortMode === 'desc' ? 'asc' : 'desc');
+        return;
+      }
       if (header && sortMode) setSortMode('');
     }, true);
     observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         const nodes = [...m.addedNodes, ...m.removedNodes];
         const ours = (n) => n.nodeType === 8 || (n.nodeType === 1 && n.classList &&
-          (n.classList.contains(BADGE_CLASS) || n.classList.contains('dpd-toast')));
+          (n.classList.contains(BADGE_CLASS) || n.classList.contains('dpd-toast') || n.classList.contains(COL_CLASS)));
         if (nodes.length && nodes.every(ours)) continue;
         // ドライブが一覧を描き直した（写真をクリックした時など）ら、画面に出る前にすぐ並べ直す。
         // MutationObserver の処理は描画より先に走るので、元の並びが一瞬見えることがなくなる。
         quickResort();
+        try { if (!stopped) renderColumns(); } catch (e) { /* 何もしない */ }
         scheduleScan();
         return;
       }
