@@ -48,7 +48,7 @@ function setup({ url, respond, stored = {} }) {
   const local = { ...stored };
   const changeListeners = [];
   w.chrome = {
-    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { sent.push(msg); setTimeout(() => cb(respond(msg)), 0); } },
+    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { sent.push(msg); setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
     storage: {
       sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
       local: {
@@ -217,7 +217,7 @@ test('写真をクリックしてドライブが一覧を描き直しても、�
 });
 
 // リスト表示の模擬ページ（見出し行と、行ごとのセル）
-function setupList({ stored = {} } = {}) {
+function setupList({ stored = {}, respond = okRespond } = {}) {
   const row = (key, name, mod) => `<div role="row" data-id="${IDS[key]}" data-w="900" data-h="48">
       <div role="gridcell" class="c-name"><span>${name}</span></div>
       <div role="gridcell" class="c-owner"><span>自分</span></div>
@@ -247,7 +247,7 @@ function setupList({ stored = {} } = {}) {
   const local = { ...stored };
   const listeners = [];
   w.chrome = {
-    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { setTimeout(() => cb(okRespond(msg)), 0); } },
+    runtime: { id: 'ext', lastError: null, sendMessage(msg, cb) { setTimeout(() => Promise.resolve(respond(msg)).then(cb), 0); } },
     storage: {
       sync: { get(def, cb) { setTimeout(() => cb({ ...def }), 0); } },
       local: { get(def, cb) { setTimeout(() => cb({ ...def, ...local }), 0); }, set(o) { Object.assign(local, o); } },
@@ -300,5 +300,44 @@ test('リスト表示: 「最終更新日」の右に「撮影日時」の列が
     await sleep(600);
     assert.strictEqual(local.sortMode, '');
     assert.strictEqual(d.querySelector('#hdr .dpd-col').textContent.trim(), '撮影日時');
+  } finally { w.close(); }
+});
+
+test('読み込み中: グリッド表示では左下に小さく件数が出て、読み終えると消える', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { w } = setup({ url: 'https://drive.google.com/drive/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', respond: (m) => gate.then(() => okRespond(m)) });
+  try {
+    await sleep(600);
+    const d = w.document;
+    const toast = d.querySelector('.dpd-toast');
+    assert.ok(toast, '並べ替えていなくても出る');
+    assert.strictEqual(toast.querySelector('.dpd-toast-text').textContent, '撮影日を読み込み中 0 / 4');
+    assert.ok(toast.querySelector('.dpd-spin'));
+    release();
+    await sleep(700);
+    assert.strictEqual(d.querySelector('.dpd-toast'), null);
+  } finally { w.close(); }
+});
+
+test('読み込み中: リスト表示では「撮影日時」列に「読み込み中…」、見出しに小さな印', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { w } = setupList({ respond: (m) => gate.then(() => okRespond(m)) });
+  try {
+    await sleep(600);
+    const d = w.document;
+    const cellOf = (key) => d.querySelector(`[data-id="${IDS[key]}"] .dpd-col`);
+    assert.strictEqual(cellOf('b').textContent.trim(), '読み込み中…');
+    assert.ok(cellOf('b').classList.contains('dpd-col-pending'));
+    assert.strictEqual(cellOf('f').textContent.trim(), '—', 'フォルダは読み込まない');
+    assert.ok(d.querySelector('#hdr .dpd-col').classList.contains('dpd-col-loading'));
+    assert.ok(d.querySelector('.dpd-toast'));
+    release();
+    await sleep(700);
+    assert.strictEqual(cellOf('b').textContent.trim(), '2024/07/20 19:45');
+    assert.ok(!cellOf('b').classList.contains('dpd-col-pending'));
+    assert.ok(!d.querySelector('#hdr .dpd-col').classList.contains('dpd-col-loading'));
+    assert.strictEqual(d.querySelector('.dpd-toast'), null);
   } finally { w.close(); }
 });

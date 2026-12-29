@@ -251,20 +251,34 @@
     return moved;
   }
 
+  // 撮影日を読み込み中の写真（リストの列やボタンの表示にも使う）
+  let pendingIds = new Set();
+
+  // 読み込み中の小さな表示（左下）。グリッド表示・リスト表示のどちらでも出す。
   function updateToast(items) {
-    let toast = document.querySelector('.dpd-toast');
     const photos = items.filter((x) => DPD.isPhotoName(x.name));
-    const pending = photos.filter((x) => !dates.has(x.id)).length;
-    if (!sortMode || !pending) {
+    pendingIds = new Set(photos.filter((x) => !dates.has(x.id)).map((x) => x.id));
+    const pending = pendingIds.size;
+    let toast = document.querySelector('.dpd-toast');
+    // サインアウト中は読み込みが止まっているので出さない
+    if (!pending || Date.now() < pausedUntil) {
       if (toast) toast.remove();
       return;
     }
     if (!toast) {
       toast = document.createElement('div');
       toast.className = 'dpd-toast';
+      toast.setAttribute('role', 'status');
+      const spin = document.createElement('span');
+      spin.className = 'dpd-spin';
+      const text = document.createElement('span');
+      text.className = 'dpd-toast-text';
+      toast.append(spin, text);
       document.body.appendChild(toast);
     }
-    toast.textContent = `撮影日を読み込み中… ${photos.length - pending} / ${photos.length}`;
+    const text = `撮影日を読み込み中 ${photos.length - pending} / ${photos.length}`;
+    const t = toast.querySelector('.dpd-toast-text');
+    if (t && t.textContent !== text) t.textContent = text;
   }
 
   // ---------- 並べ替えメニューへの追加 ----------
@@ -499,6 +513,7 @@
   function columnTextFor(id) {
     const t = dates.has(id) ? DPD.parseExifTime(dates.get(id)) : null;
     if (t) return DPD.formatTaken(t, true);
+    if (pendingIds.has(id)) return '読み込み中…';
     return '';
   }
 
@@ -534,6 +549,7 @@
       }
     }
     head.classList.toggle('dpd-col-active', !!sortMode);
+    head.classList.toggle('dpd-col-loading', pendingIds.size > 0 && Date.now() >= pausedUntil);
     const arrow = sortMode === 'asc' ? ' ↑' : sortMode === 'desc' ? ' ↓' : '';
     const headLeaf = [...head.querySelectorAll('*')].find((n) => n.childElementCount === 0 && (n.textContent || '').trim()) || head;
     if (headLeaf.textContent !== COL_HEADER_TEXT + arrow) headLeaf.textContent = COL_HEADER_TEXT + arrow;
@@ -560,6 +576,7 @@
       const leaf = [...cell.querySelectorAll('*')].find((n) => n.childElementCount === 0) || cell;
       const shown = text || '—';
       if (leaf.textContent !== shown) leaf.textContent = shown;
+      cell.classList.toggle('dpd-col-pending', pendingIds.has(id));
     }
     columnsActive = true;
   }
@@ -577,6 +594,7 @@
     try { injectMenus(); } catch (e) { /* メニューの形が想定外なら何もしない */ }
     try { relabelTriggers(); } catch (e) { /* ボタンの形が想定外なら何もしない */ }
     const items = collectItems();
+    updateToast(items);
     try { renderColumns(); } catch (e) { /* 想定外の画面構造なら何もしない */ }
     renderBadges(items);
     if (sortMode) {
@@ -585,7 +603,6 @@
       restorePending = false;
       permute(items, '');
     }
-    updateToast(items);
     if (items.length) await fetchDates(items);
   }
 
