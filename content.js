@@ -546,7 +546,7 @@
   let quickPausedUntil = 0;
 
   function quickResort() {
-    if (stopped || !sortMode || Date.now() < quickPausedUntil) return;
+    if (stopped || !sortMode || Date.now() < quickPausedUntil || typing()) return;
     try {
       if (location.href !== lastHref) return; // 画面が変わった時は通常の処理に任せる
       const moved = permute(collectItems(), sortMode);
@@ -935,6 +935,25 @@
     columnsActive = true;
   }
 
+  // ---------- 文字入力中は何もしない ----------
+  // 「説明を追加」などの入力欄で日本語を変換している間に画面を触ると、変換が途中で確定されることがある。
+  // 変換中（compositionstart〜compositionend）と、入力欄にフォーカスがある間は、並べ直し・列の描画・
+  // フォーカスの戻しをしない。入力欄の中の変化も無視する。
+  let composing = false;
+  const EDITABLE_SEL = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]';
+  function isEditable(n) {
+    const el = n && (n.nodeType === 1 ? n : n.parentElement);
+    return !!(el && el.closest && (el.closest(EDITABLE_SEL) || el.isContentEditable));
+  }
+  // 入力欄にフォーカスがあっても、最後のキー入力から少し経てば（検索欄に残ったままの時など）普段どおり動く
+  let lastTypedAt = 0;
+  const TYPING_QUIET_MS = 1500;
+  function typing() {
+    if (composing) return true;
+    const ed = isEditable(document.activeElement);
+    return ed && Date.now() - lastTypedAt < TYPING_QUIET_MS;
+  }
+
   // ---------- スクロール位置を守る ----------
   // 写真の並べ直しで要素を付け替えると、ブラウザがスクロール位置を調整したり、
   // 選んでいた写真から操作の焦点（フォーカス）が外れたりすることがある。前後で元に戻す。
@@ -964,7 +983,7 @@
       if (n.scrollLeft !== left) n.scrollLeft = left;
     }
     const a = v.active;
-    if (a && a !== document.body && a.isConnected && document.activeElement !== a) {
+    if (!composing && a && a !== document.body && a.isConnected && document.activeElement !== a && !isEditable(document.activeElement)) {
       try { a.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
     }
   }
@@ -1023,6 +1042,7 @@
       seqCounter = 0;
       for (const [id, t] of dates) if (t === null) dates.delete(id);
     }
+    if (typing()) { scheduleScan(TYPING_QUIET_MS); return; } // 入力の手が止まってから続ける
     try { injectMenus(); } catch (e) { /* メニューの形が想定外なら何もしない */ }
     try { relabelTriggers(); } catch (e) { /* ボタンの形が想定外なら何もしない */ }
     const items = collectItems();
@@ -1085,6 +1105,8 @@
         const ours = (n) => n.nodeType === 8 || (n.nodeType === 1 && n.classList &&
           (n.classList.contains(BADGE_CLASS) || n.classList.contains('dpd-toast') || n.classList.contains(COL_CLASS)));
         if (nodes.length && nodes.every(ours)) continue;
+        if (isEditable(m.target)) continue; // 入力欄の中の変化は関係ない
+        if (typing()) { scheduleScan(); return; } // 変換中・入力中は画面を触らない
         // ドライブが一覧を描き直した（写真をクリックした時など）ら、画面に出る前にすぐ並べ直す。
         // MutationObserver の処理は描画より先に走るので、元の並びが一瞬見えることがなくなる。
         quickResort();
@@ -1096,6 +1118,10 @@
     observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded', 'style'] });
     window.addEventListener('resize', () => scheduleScan());
     document.addEventListener('pointerdown', startClickGuard, true);
+    document.addEventListener('compositionstart', () => { composing = true; }, true);
+    const noteTyping = (ev) => { if (isEditable(ev.target)) lastTypedAt = Date.now(); };
+    for (const t of ['keydown', 'beforeinput', 'input', 'focusin']) document.addEventListener(t, noteTyping, true);
+    document.addEventListener('compositionend', () => { composing = false; scheduleScan(300); }, true);
     document.addEventListener('scroll', onAnyScroll, true);
     for (const t of ['wheel', 'touchmove', 'keydown']) document.addEventListener(t, cancelClickGuard, { capture: true, passive: true });
     setInterval(() => {

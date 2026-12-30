@@ -626,3 +626,33 @@ test('並べ直しで要素を付け替えても、スクロール位置と選�
     assert.strictEqual(d.activeElement, tileC);
   } finally { w.close(); }
 });
+
+test('入力欄で文字を変換している間は、並べ直しも列の描画もフォーカスの戻しもしない', async () => {
+  const { w, local, order } = setup({ url: 'https://drive.google.com/drive/u/1/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', respond: okRespond });
+  try {
+    await sleep(600);
+    const d = w.document;
+    d.body.insertAdjacentHTML('beforeend', '<div id="details"><textarea id="desc"></textarea><div contenteditable="true" id="ce">a</div></div>');
+    const ta = d.getElementById('desc');
+    ta.focus();
+    ta.dispatchEvent(new w.Event('compositionstart', { bubbles: true }));
+    const before = order().join('|');
+    let moves = 0;
+    const orig = w.Node.prototype.replaceChild;
+    w.Node.prototype.replaceChild = function (...a) { moves++; return orig.apply(this, a); };
+    local.sortMode = 'desc';
+    w.__dpdTestStorageChange({ sortMode: { newValue: 'desc' } }, 'local');
+    d.getElementById('ce').firstChild.data = 'aあ'; // 入力欄の中の変化
+    d.body.appendChild(d.createElement('span')); // ドライブ側の描き直し
+    await sleep(700);
+    assert.strictEqual(moves, 0, '変換中は並べ直さない');
+    assert.strictEqual(order().join('|'), before);
+    assert.strictEqual(d.activeElement, ta);
+    // 変換が終わって入力の手が止まれば並べ直す
+    ta.dispatchEvent(new w.Event('compositionend', { bubbles: true }));
+    w.Node.prototype.replaceChild = orig;
+    await sleep(2300);
+    assert.strictEqual(order().filter((x) => /\.(jpg|JPG|heic)$/.test(x))[0], 'new.JPG');
+    assert.strictEqual(d.activeElement, ta);
+  } finally { w.close(); }
+});
