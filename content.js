@@ -1096,8 +1096,19 @@
     }, true);
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (sender.id !== chrome.runtime.id || !msg || msg.type !== 'diagnose') return false;
-      try { sendResponse({ ok: true, info: describeLayout() }); } catch (e) { sendResponse({ ok: false, error: String(e) }); }
-      return false;
+      let info;
+      try { info = describeLayout(); } catch (e) { sendResponse({ ok: false, error: String(e) }); return false; }
+      // ドライブの中に埋め込まれた枠（詳細パネルなど）での入力の記録も添える
+      try {
+        chrome.storage.local.get({ imeFrames: {} }, (o) => {
+          info.imeFrames = chrome.runtime.lastError ? 'error' : o.imeFrames;
+          sendResponse({ ok: true, info });
+        });
+        return true;
+      } catch (e) {
+        sendResponse({ ok: true, info });
+        return false;
+      }
     });
     observer = new MutationObserver((mutations) => {
       for (const m of mutations) {

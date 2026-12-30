@@ -5,9 +5,9 @@ const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 
-function setup(stored = {}) {
+function setup(stored = {}, url = 'https://drive.google.com/drive/my-drive') {
   const dom = new JSDOM('<!doctype html><body><div id="details"><textarea id="desc"></textarea><div contenteditable="true" id="ce"></div></div><div id="grid" tabindex="0"></div></body>',
-    { url: 'https://drive.google.com/drive/my-drive', runScripts: 'outside-only' });
+    { url, runScripts: 'outside-only' });
   const w = dom.window;
   const listeners = [];
   w.chrome = { runtime: { lastError: null }, storage: { sync: { get(def, cb) { cb({ ...def, ...stored }); } }, onChanged: { addListener(fn) { listeners.push(fn); } } } };
@@ -48,5 +48,14 @@ test('設定でオフにすると何もしない', () => {
     change({ imeFix: { newValue: false } });
     key(w.document.getElementById('desc'), 229);
     assert.strictEqual(seen.length, 2);
+  } finally { w.close(); }
+});
+
+test('ドライブ以外のページでは何もしない', () => {
+  const { w, seen, key } = setup({}, 'https://mail.google.com/mail/u/0/');
+  try {
+    key(w.document.getElementById('desc'), 229);
+    assert.strictEqual(seen.length, 2);
+    assert.strictEqual(w.__dpdIme, undefined);
   } finally { w.close(); }
 });

@@ -8,6 +8,18 @@
 // ドライブより先に受け取るため、ページの読み込み開始時（document_start）に登録する。
 (() => {
   if (window.__dpdIme) return;
+  // ドライブのページの中（ドライブの中に埋め込まれた枠も含む）だけで動く
+  const isTop = window.top === window;
+  let inDrive = false;
+  try {
+    if (isTop) inDrive = location.hostname === 'drive.google.com';
+    else {
+      const anc = location.ancestorOrigins ? [...location.ancestorOrigins] : [];
+      inDrive = anc.length > 0 && anc[anc.length - 1] === 'https://drive.google.com';
+    }
+  } catch (e) { inDrive = false; }
+  if (!inDrive) return;
+  const frameKey = isTop ? 'top' : `${location.origin}#${Math.random().toString(36).slice(2, 7)}`;
   let enabled = true;
   const log = [];
   const ids = new WeakMap();
@@ -43,6 +55,26 @@
       editable: !!ed, el: idOf(ed || el), active: idOf(document.activeElement)
     }, extra || {}));
     if (log.length > 40) log.shift();
+    saveSoon();
+  }
+
+  // 埋め込まれた枠の中の記録は、調査情報に入れるため Chrome の中に一時保存する（打った文字は含まない）
+  let saveTimer = null;
+  function saveSoon() {
+    if (isTop || saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      try {
+        chrome.storage.local.get({ imeFrames: {} }, (o) => {
+          if (chrome.runtime.lastError) return;
+          const frames = o.imeFrames || {};
+          const now = Date.now();
+          for (const k of Object.keys(frames)) if (now - (frames[k].at || 0) > 30 * 60 * 1000) delete frames[k];
+          frames[frameKey] = { at: now, enabled, blocked: stats.blocked, events: log.slice(-25) };
+          chrome.storage.local.set({ imeFrames: frames });
+        });
+      } catch (e) { /* 拡張機能が止まっている時は何もしない */ }
+    }, 700);
   }
 
   function onKey(ev) {
@@ -68,5 +100,6 @@
     chrome.storage.onChanged.addListener((c, area) => { if (area === 'sync' && c.imeFix) enabled = c.imeFix.newValue !== false; });
   } catch (e) { /* 拡張機能が止まっている時は何もしない */ }
 
+  if (isTop) { try { chrome.storage.local.remove('imeFrames'); } catch (e) { /* ignore */ } }
   window.__dpdIme = { dump: () => ({ enabled, blocked: stats.blocked, events: log.slice() }) };
 })();

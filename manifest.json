@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Drive 撮影日ビューア",
   "short_name": "Drive撮影日",
-  "version": "3.8.0",
+  "version": "3.8.1",
   "description": "ウェブ版Googleドライブの並べ替えメニューに「撮影日（新しい順・古い順）」を追加し、写真に撮影日を表示します。設定不要。",
   "icons": {
     "16": "icons/icon16.png",
@@ -33,13 +33,16 @@
   "content_scripts": [
     {
       "matches": [
-        "https://drive.google.com/*"
+        "https://*.google.com/*",
+        "https://*.googleusercontent.com/*"
       ],
       "js": [
         "ime.js"
       ],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     },
     {
       "matches": [
