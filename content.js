@@ -338,7 +338,7 @@
       datesKnown: items.filter((x) => DPD.parseExifTime(dates.get(x.id))).length,
       columnsActive, columnsBroken, listLayout: headerRow,
       sortMenusFound: (() => { try { return findSortMenus().length; } catch (e) { return 'error'; } })(),
-      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, scroll: { ...scrollDiag }, columns: { ...colDiag },
+      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, scroll: { ...scrollDiag }, ime: (() => { try { return window.__dpdIme ? window.__dpdIme.dump() : null; } catch (e) { return 'error'; } })(), columns: { ...colDiag },
       sortCheck: (() => {
         try {
           if (!sortMode) return null;

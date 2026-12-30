@@ -3,7 +3,7 @@
   const $ = (id) => document.getElementById(id);
   async function init() {
     const local = await chrome.storage.local.get({ sortMode: '' });
-    const sync = await chrome.storage.sync.get({ showBadges: true, showTime: false, showColumn: true });
+    const sync = await chrome.storage.sync.get({ showBadges: true, showTime: false, showColumn: true, imeFix: true });
     const mode = local.sortMode === 'asc' || local.sortMode === 'desc' ? local.sortMode : '';
     for (const r of document.querySelectorAll('input[name="sort"]')) {
       r.checked = r.value === mode;
@@ -15,6 +15,8 @@
     $('showTime').addEventListener('change', () => chrome.storage.sync.set({ showTime: $('showTime').checked }));
     $('showColumn').checked = sync.showColumn !== false;
     $('showColumn').addEventListener('change', () => chrome.storage.sync.set({ showColumn: $('showColumn').checked }));
+    $('imeFix').checked = sync.imeFix !== false;
+    $('imeFix').addEventListener('change', () => chrome.storage.sync.set({ imeFix: $('imeFix').checked }));
     $('diag').addEventListener('click', async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab) { $('diagMsg').textContent = 'タブが見つかりませんでした。'; return; }
