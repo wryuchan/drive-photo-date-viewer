@@ -59,3 +59,31 @@ test('ドライブ以外のページでは何もしない', () => {
     assert.strictEqual(w.__dpdIme, undefined);
   } finally { w.close(); }
 });
+
+test('変換の途中の入力の知らせはドライブに渡さず、変換が終わった時に1回だけ知らせる', async () => {
+  const { w } = setup();
+  try {
+    const d = w.document;
+    const ce = d.getElementById('ce');
+    const seen = [];
+    d.addEventListener('input', (e) => seen.push(['input', e.isComposing === true]));
+    d.addEventListener('beforeinput', () => seen.push(['beforeinput']));
+    d.addEventListener('compositionend', () => seen.push(['compositionend']));
+    const fire = (type, init = {}) => {
+      const Ctor = /^composition/.test(type) ? w.CompositionEvent : w.InputEvent;
+      const ev = new Ctor(type, { bubbles: true, ...init });
+      if ('isComposing' in init) Object.defineProperty(ev, 'isComposing', { get: () => init.isComposing });
+      if ('inputType' in init) Object.defineProperty(ev, 'inputType', { get: () => init.inputType });
+      ce.dispatchEvent(ev);
+    };
+    fire('compositionstart');
+    fire('beforeinput', { isComposing: true, inputType: 'insertCompositionText' });
+    fire('input', { isComposing: true, inputType: 'insertCompositionText' });
+    fire('compositionend');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(seen)), [['compositionend'], ['input', false]]);
+    // 半角のふつうの入力はそのまま渡す
+    fire('input', { isComposing: false, inputType: 'insertText' });
+    assert.strictEqual(seen.length, 3);
+  } finally { w.close(); }
+});

@@ -70,7 +70,7 @@
           const frames = o.imeFrames || {};
           const now = Date.now();
           for (const k of Object.keys(frames)) if (now - (frames[k].at || 0) > 30 * 60 * 1000) delete frames[k];
-          frames[frameKey] = { at: now, enabled, blocked: stats.blocked, events: log.slice(-25) };
+          frames[frameKey] = { at: now, enabled, blocked: stats.blocked, events: log.slice(-40) };
           chrome.storage.local.set({ imeFrames: frames });
         });
       } catch (e) { /* 拡張機能が止まっている時は何もしない */ }
@@ -90,10 +90,60 @@
     }
   }
   for (const t of ['keydown', 'keypress', 'keyup']) window.addEventListener(t, onKey, true);
-  window.addEventListener('compositionstart', (ev) => note('compositionstart', ev), true);
-  window.addEventListener('compositionend', (ev) => note('compositionend', ev), true);
+  // v3.8.1 の調査で、1文字目の変換が始まった直後（最初の文字が入った時）に、変換が終わる合図なしに
+  // 打ち切られていた。入力欄が空から文字ありに変わったのを見て、ドライブが入力欄の中身を描き直すため
+  // と見ている。そこで、変換の途中の入力の知らせ（beforeinput / input）はドライブに渡さず、
+  // 変換が終わった時に、まとめて1回だけ「入力があった」と知らせる。
+  let compTarget = null;
+  let compMutations = 0;
+  let compObserver = null;
+  function onComposition(ev) {
+    const ed = editableOf(targetOf(ev));
+    if (ev.type === 'compositionstart') {
+      const restarted = !!compTarget; // 前の変換が終わる合図なしに次が始まった
+      note('compositionstart', ev, restarted ? { restartedWithoutEnd: true, mutationsBefore: compMutations } : null);
+      compTarget = ed;
+      compMutations = 0;
+      if (compObserver) compObserver.disconnect();
+      if (ed && typeof MutationObserver === 'function') {
+        compObserver = new MutationObserver((ms) => { for (const m of ms) if (m.type === 'childList' || m.type === 'attributes') compMutations++; });
+        compObserver.observe(ed, { childList: true, subtree: true, attributes: true });
+      }
+      return;
+    }
+    // compositionend
+    note('compositionend', ev, { mutations: compMutations });
+    if (compObserver) { compObserver.disconnect(); compObserver = null; }
+    const target = compTarget || ed;
+    compTarget = null;
+    if (enabled && target && target.isConnected) {
+      // ドライブに、確定した文字が入ったことを知らせる（保存などのため）
+      setTimeout(() => {
+        try {
+          const ie = typeof InputEvent === 'function'
+            ? new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: null })
+            : new Event('input', { bubbles: true, composed: true });
+          passThrough = true;
+          target.dispatchEvent(ie);
+        } catch (e) { /* ignore */ } finally { passThrough = false; }
+      }, 0);
+    }
+  }
+  let passThrough = false;
+  window.addEventListener('compositionstart', onComposition, true);
+  window.addEventListener('compositionend', onComposition, true);
+
+  function onInput(ev) {
+    if (passThrough) return;
+    const ed = editableOf(targetOf(ev));
+    const comp = ev.isComposing || /Composition/.test(ev.inputType || '');
+    const block = enabled && ed && comp;
+    if (ev.type === 'beforeinput' || !comp) note(ev.type, ev, { inputType: ev.inputType || '', composing: !!ev.isComposing, blocked: !!block });
+    if (block) ev.stopImmediatePropagation(); // 既定の動き（文字が入ること）は止めない
+  }
   window.addEventListener('focusin', (ev) => note('focusin', ev), true);
-  window.addEventListener('beforeinput', (ev) => note('beforeinput', ev, { inputType: ev.inputType || '' }), true);
+  window.addEventListener('beforeinput', onInput, true);
+  window.addEventListener('input', onInput, true);
 
   try {
     chrome.storage.sync.get({ imeFix: true }, (s) => { if (!chrome.runtime.lastError) enabled = s.imeFix !== false; });
