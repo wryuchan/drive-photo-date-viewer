@@ -570,3 +570,59 @@ test('並べ替えの矢印: 矢印の下の水色の丸ごと写し、元の列
     assert.ok(arrow.chain.some((c) => c.isBox && c.bg === 'rgb(194, 231, 255)'));
   } finally { w.close(); }
 });
+
+function makeScroller(w, el, { height = 300, full = 3000, start = 0 } = {}) {
+  let top = start;
+  el.style.overflowY = 'auto';
+  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => full });
+  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => height });
+  Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => top, set: (v) => { top = v; } });
+  return { scrollTo(v) { top = v; el.dispatchEvent(new w.Event('scroll')); } };
+}
+
+test('写真をクリックした直後に、写真が見えなくなるほど飛んだら元の位置に戻す', async () => {
+  const { w } = setup({ url: 'https://drive.google.com/drive/u/1/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', respond: okRespond, stored: { sortMode: 'desc' } });
+  try {
+    await sleep(600);
+    const d = w.document;
+    const grid = d.getElementById('grid');
+    const sc = makeScroller(w, grid, { start: 400 });
+    const tileA = d.querySelector(`[data-id="${IDS.a}"]`);
+    // 見えている判定のため、クリックした写真の位置を決める（飛んだ後は画面の外）
+    tileA.getBoundingClientRect = () => ({ top: grid.scrollTop === 400 ? 50 : -2000, bottom: grid.scrollTop === 400 ? 250 : -1800, width: 200, height: 200, left: 0 });
+    grid.getBoundingClientRect = () => ({ top: 0, bottom: 300, width: 800, height: 300, left: 0 });
+    tileA.dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    sc.scrollTo(2600);
+    assert.strictEqual(grid.scrollTop, 400);
+    // 自分でホイールを回した時は戻さない
+    tileA.dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    d.dispatchEvent(new w.Event('wheel'));
+    sc.scrollTo(2600);
+    assert.strictEqual(grid.scrollTop, 2600);
+    const res = await new Promise((r) => w.__dpdOnMessage({ type: 'diagnose' }, { id: 'ext' }, r));
+    assert.strictEqual(res.info.scroll.clickJumpsUndone, 1);
+  } finally { w.close(); }
+});
+
+test('並べ直しで要素を付け替えても、スクロール位置と選んでいた写真のフォーカスは動かさない', async () => {
+  const { w, local, order } = setup({ url: 'https://drive.google.com/drive/u/1/folders/1FolderXXXXXXXXXXXXXXXXXXXXXXXXX', respond: okRespond });
+  try {
+    await sleep(600);
+    const d = w.document;
+    const grid = d.getElementById('grid');
+    makeScroller(w, grid, { start: 500 });
+    const tileC = d.querySelector(`[data-id="${IDS.c}"]`);
+    tileC.setAttribute('tabindex', '0');
+    tileC.focus();
+    // 付け替えのたびにブラウザが位置を変えてしまう状況をまねる
+    const orig = w.Node.prototype.replaceChild;
+    w.Node.prototype.replaceChild = function (...a) { grid.scrollTop = 0; return orig.apply(this, a); };
+    local.sortMode = 'desc';
+    w.__dpdTestStorageChange({ sortMode: { newValue: 'desc' } }, 'local');
+    await sleep(700);
+    w.Node.prototype.replaceChild = orig;
+    assert.strictEqual(order().filter((x) => /\.(jpg|JPG|heic)$/.test(x))[0], 'new.JPG');
+    assert.strictEqual(grid.scrollTop, 500);
+    assert.strictEqual(d.activeElement, tileC);
+  } finally { w.close(); }
+});

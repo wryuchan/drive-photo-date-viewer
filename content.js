@@ -290,12 +290,14 @@
       const current = [...units].sort(docOrder);
       const desired = [...group].sort((a, b) => compareForMode(a, b, mode)).map((x) => x.unit);
       if (!current.every((u, i) => u === desired[i])) {
+        const keep = saveView(current[0]);
         const slots = current.map((u) => {
           const mark = document.createComment('dpd-slot');
           u.parentNode.insertBefore(mark, u);
           return mark;
         });
         desired.forEach((u, i) => slots[i].parentNode.replaceChild(u, slots[i]));
+        restoreView(keep);
         moved = true;
         diag.lastMoved++;
       }
@@ -336,7 +338,7 @@
       datesKnown: items.filter((x) => DPD.parseExifTime(dates.get(x.id))).length,
       columnsActive, columnsBroken, listLayout: headerRow,
       sortMenusFound: (() => { try { return findSortMenus().length; } catch (e) { return 'error'; } })(),
-      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, columns: { ...colDiag },
+      quickPaused: Date.now() < quickPausedUntil, diag: { ...diag }, scroll: { ...scrollDiag }, columns: { ...colDiag },
       sortCheck: (() => {
         try {
           if (!sortMode) return null;
@@ -933,6 +935,84 @@
     columnsActive = true;
   }
 
+  // ---------- スクロール位置を守る ----------
+  // 写真の並べ直しで要素を付け替えると、ブラウザがスクロール位置を調整したり、
+  // 選んでいた写真から操作の焦点（フォーカス）が外れたりすることがある。前後で元に戻す。
+  function scrollersOf(el) {
+    const out = [];
+    for (let n = el && el.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 1) {
+        let oy = '';
+        try { oy = getComputedStyle(n).overflowY; } catch (e) { /* ignore */ }
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') out.push(n);
+      }
+    }
+    if (document.scrollingElement) out.push(document.scrollingElement);
+    return out;
+  }
+
+  function saveView(el) {
+    return {
+      scrolls: scrollersOf(el).map((n) => [n, n.scrollTop, n.scrollLeft]),
+      active: document.activeElement
+    };
+  }
+
+  function restoreView(v) {
+    for (const [n, top, left] of v.scrolls) {
+      if (n.scrollTop !== top) { n.scrollTop = top; scrollDiag.restoredAfterMove++; }
+      if (n.scrollLeft !== left) n.scrollLeft = left;
+    }
+    const a = v.active;
+    if (a && a !== document.body && a.isConnected && document.activeElement !== a) {
+      try { a.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // 写真をクリックした直後に、クリックした写真が見えなくなるほど一気にスクロールされたら元に戻す。
+  // （詳細パネルを開いたまま別の写真を選ぶと、ずっと下まで飛ぶことがあるため）
+  // ホイールやキー操作など、自分でスクロールした時は何もしない。
+  const scrollDiag = { restoredAfterMove: 0, clickJumpsUndone: 0, lastJump: 0 };
+  let clickGuard = null;
+
+  function inView(el, scroller) {
+    const r = el.getBoundingClientRect();
+    const isRoot = scroller === document.scrollingElement;
+    const top = isRoot ? 0 : scroller.getBoundingClientRect().top;
+    const bottom = isRoot ? window.innerHeight : scroller.getBoundingClientRect().bottom;
+    return r.bottom > top && r.top < bottom;
+  }
+
+  function startClickGuard(ev) {
+    clickGuard = null;
+    if (stopped || ev.button !== 0) return;
+    const item = ev.target && ev.target.closest && ev.target.closest('[data-id]');
+    if (!item || ev.target.closest('.' + COL_CLASS + '[data-dpd-col="header"]')) return;
+    const scrollers = scrollersOf(item).filter((n) => n !== document.scrollingElement || n.scrollTop > 0);
+    if (!scrollers.length) return;
+    clickGuard = { id: item.getAttribute('data-id'), until: Date.now() + 2500, scrolls: scrollers.map((n) => [n, n.scrollTop]) };
+  }
+
+  function onAnyScroll(ev) {
+    const g = clickGuard;
+    if (!g) return;
+    if (Date.now() > g.until) { clickGuard = null; return; }
+    const target = ev.target === document ? document.scrollingElement : ev.target;
+    const rec = g.scrolls.find(([n]) => n === target);
+    if (!rec) return;
+    const [scroller, before] = rec;
+    const jump = scroller.scrollTop - before;
+    if (Math.abs(jump) < 40) return;
+    let item = null;
+    for (const n of document.querySelectorAll('[data-id]')) { if (n.getAttribute('data-id') === g.id) { item = n; break; } }
+    if (item && inView(item, scroller)) return; // クリックした写真が見えていれば普通のスクロール
+    scrollDiag.lastJump = Math.round(jump);
+    scrollDiag.clickJumpsUndone++;
+    scroller.scrollTop = before;
+  }
+
+  function cancelClickGuard() { clickGuard = null; }
+
   // ---------- 全体 ----------
 
   async function scan() {
@@ -1015,6 +1095,9 @@
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-id', 'aria-expanded', 'style'] });
     window.addEventListener('resize', () => scheduleScan());
+    document.addEventListener('pointerdown', startClickGuard, true);
+    document.addEventListener('scroll', onAnyScroll, true);
+    for (const t of ['wheel', 'touchmove', 'keydown']) document.addEventListener(t, cancelClickGuard, { capture: true, passive: true });
     setInterval(() => {
       if (stopped) return;
       if (pausedUntil && Date.now() >= pausedUntil) {
